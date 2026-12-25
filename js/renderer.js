@@ -1,17 +1,29 @@
 /**
- * 2.5D Canvas renderer for Flex Track Racer.
- * Inspired by a vibrant roll-up royal-blue flexible racing track toy
- * on green foam blocks against a warm lime-green studio backdrop.
+ * Full 3D Three.js WebGL renderer for Flex Track Racer.
+ * Renders a coherent sunlit playroom scene:
+ *  - Warm light-wood tabletop/floor + tactile lime-green EVA playmat
+ *  - 3D beveled matte green foam support blocks casting soft shadows
+ *  - 3D curved royal-blue flexible PVC track with raised walls, lane dividers,
+ *    translucent white silicone suction cups, animated boost pads, and checkered finish arch
+ *  - 3D glossy multi-part die-cast toy sports cars with spinning wheels & turbo flames
+ *  - Large photorealistic immersed avatar (idle / real-hand placing / cheering poses)
  */
 
-const DEPTH_X = 0.36;
-const DEPTH_Y = 0.24;
-const LANE_WIDTH = 0.28;
-const TRACK_EDGE_PAD = 0.08;
-const TRACK_THICKNESS = 0.07;
-const LOOP_HELIX_HALF = 0.42;
+import * as THREE from '../vendor/three.module.min.js';
 
-const CONFETTI_COLORS = ['#ef5350', '#42a5f5', '#ffca28', '#ffffff', '#66bb6a', '#ff7043'];
+const LANE_WIDTH = 0.34;
+const TRACK_EDGE_PAD = 0.1;
+const TRACK_THICKNESS = 0.085;
+const TRACK_WALL_H = 0.095;
+const TRACK_WALL_T = 0.055;
+const LOOP_HELIX_HALF = 0.56;
+
+// Exact measured coordinates from assets/girl-idle.png & assets/girl-placing.png
+const IDLE_HEAD_U = 0.5078;
+const PLACING_HEAD_U = 0.5966;
+const PLACING_HAND_UV = { x: 0.0996, y: 0.7931 };
+
+const CONFETTI_HEX = [0xef5350, 0x42a5f5, 0xffca28, 0xffffff, 0x66bb6a, 0xff7043];
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -27,9 +39,8 @@ function smoothstep(t) {
 }
 
 /**
- * Computes a smooth per-sample depth offset (zOffset) so 360° loops
- * spiral cleanly from back (+z) at entry to front (-z) at exit,
- * preventing visual overlap at the bottom crossing.
+ * Computes smooth per-sample Z offsets (Three.js +Z toward camera, -Z back)
+ * so 360° vertical loops spiral cleanly from back (-Z) at entry to front (+Z) at exit.
  */
 function computeTrackDepthProfile(track) {
   const samples = track?.samples || [];
@@ -37,7 +48,6 @@ function computeTrackDepthProfile(track) {
   const zOffsets = new Float32Array(n);
   if (n === 0) return zOffsets;
 
-  // Identify contiguous loop runs
   const loops = [];
   let inLoop = false;
   let startIdx = 0;
@@ -51,11 +61,9 @@ function computeTrackDepthProfile(track) {
     }
   }
   if (inLoop) loops.push({ start: startIdx, end: n - 1 });
-
   if (loops.length === 0) return zOffsets;
 
-  const rampDist = 0.85; // meters before/after loop to smoothly ease z
-
+  const rampDist = 0.95;
   for (const loop of loops) {
     const sStart = samples[loop.start].s;
     const sEnd = samples[loop.end].s;
@@ -67,14 +75,14 @@ function computeTrackDepthProfile(track) {
           typeof sample.loopPhase === 'number'
             ? clamp(sample.loopPhase, 0, 1)
             : (i - loop.start) / Math.max(1, loop.end - loop.start);
-        // Entry at +LOOP_HELIX_HALF (back), smoothly spirals to -LOOP_HELIX_HALF (front) at exit
-        zOffsets[i] += lerp(LOOP_HELIX_HALF, -LOOP_HELIX_HALF, phase);
+        // Entry at -LOOP_HELIX_HALF (further back), spiraling to +LOOP_HELIX_HALF (closer to viewer)
+        zOffsets[i] += lerp(-LOOP_HELIX_HALF, LOOP_HELIX_HALF, phase);
       } else if (sample.s < sStart && sample.s > sStart - rampDist) {
         const t = smoothstep((sample.s - (sStart - rampDist)) / rampDist);
-        zOffsets[i] += LOOP_HELIX_HALF * t;
+        zOffsets[i] += -LOOP_HELIX_HALF * t;
       } else if (sample.s > sEnd && sample.s < sEnd + rampDist) {
         const t = 1 - smoothstep((sample.s - sEnd) / rampDist);
-        zOffsets[i] += -LOOP_HELIX_HALF * t;
+        zOffsets[i] += LOOP_HELIX_HALF * t;
       }
     }
   }
@@ -88,7 +96,6 @@ function sampleDepthAtS(samples, zOffsets, s) {
   if (s <= samples[0].s) return zOffsets[0];
   if (s >= samples[n - 1].s) return zOffsets[n - 1];
 
-  // Binary search for fast lookup
   let lo = 0;
   let hi = n - 1;
   while (hi - lo > 1) {
@@ -102,294 +109,1213 @@ function sampleDepthAtS(samples, zOffsets, s) {
   return lerp(zOffsets[lo], zOffsets[hi], t);
 }
 
+// Lane 0 is closest to camera (+Z), higher lanes further back (-Z)
 function getLaneZ(lane, laneCount) {
   const count = Math.max(1, laneCount || 2);
-  return (lane - (count - 1) * 0.5) * LANE_WIDTH;
+  return ((count - 1) * 0.5 - lane) * LANE_WIDTH;
 }
 
-function shadeHex(hex, factor) {
-  if (!hex || typeof hex !== 'string' || !hex.startsWith('#')) return hex || '#3f51b5';
-  const clean = hex.slice(1);
-  const full =
-    clean.length === 3
-      ? clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2]
-      : clean;
-  const num = parseInt(full, 16);
-  if (Number.isNaN(num)) return hex;
-  const r = clamp(Math.round(((num >> 16) & 255) * factor), 0, 255);
-  const g = clamp(Math.round(((num >> 8) & 255) * factor), 0, 255);
-  const b = clamp(Math.round((num & 255) * factor), 0, 255);
-  return `rgb(${r}, ${g}, ${b})`;
+/* ============================================================================
+ * Procedural Canvas Textures (zero external texture files)
+ * ========================================================================== */
+
+function createPlayroomWallTexture() {
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 512;
+  const g = c.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0, '#f4fae9');
+  grad.addColorStop(0.38, '#e3f3cc');
+  grad.addColorStop(0.75, '#cde6ab');
+  grad.addColorStop(1, '#b6d88a');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 512);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }
+
+function createWoodTexture() {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 512;
+  const g = c.getContext('2d');
+  g.fillStyle = '#d9b991';
+  g.fillRect(0, 0, 512, 512);
+
+  for (let i = 0; i < 90; i++) {
+    const y = (i / 90) * 512;
+    g.strokeStyle = i % 3 === 0 ? 'rgba(166, 124, 78, 0.16)' : 'rgba(245, 226, 198, 0.14)';
+    g.lineWidth = 2 + (i % 4);
+    g.beginPath();
+    g.moveTo(0, y);
+    g.bezierCurveTo(170, y + Math.sin(i) * 5, 340, y - Math.cos(i) * 5, 512, y);
+    g.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(4, 3);
+  return tex;
+}
+
+function createFoamGrainTexture(baseHex, speckDark, speckLight) {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = baseHex;
+  g.fillRect(0, 0, 256, 256);
+
+  // Subtle tactile EVA foam micro-pebble grain
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let i = 0; i < 1600; i++) {
+    const x = rand() * 256;
+    const y = rand() * 256;
+    const r = 0.8 + rand() * 1.6;
+    g.fillStyle = rand() > 0.5 ? speckLight : speckDark;
+    g.beginPath();
+    g.arc(x, y, r, 0, Math.PI * 2);
+    g.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(6, 4);
+  return tex;
+}
+
+function createTrackDeckTexture(laneCount) {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 128;
+  const g = c.getContext('2d');
+
+  // Rich royal-blue flexible PVC base
+  const grad = g.createLinearGradient(0, 0, 512, 0);
+  grad.addColorStop(0, '#364fc7');
+  grad.addColorStop(0.12, '#4263eb');
+  grad.addColorStop(0.5, '#4c6ef5');
+  grad.addColorStop(0.88, '#4263eb');
+  grad.addColorStop(1, '#364fc7');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 512, 128);
+
+  // Subtle longitudinal vinyl sheen lines
+  g.fillStyle = 'rgba(255, 255, 255, 0.06)';
+  for (let i = 0; i < laneCount; i++) {
+    const x0 = ((i + 0.25) / laneCount) * 512;
+    const w = (0.5 / laneCount) * 512;
+    g.fillRect(x0, 0, w, 128);
+  }
+
+  // Crisp raised lane divider stripes
+  if (laneCount > 1) {
+    for (let d = 1; d < laneCount; d++) {
+      const x = (d / laneCount) * 512;
+      g.fillStyle = 'rgba(20, 32, 95, 0.35)';
+      g.fillRect(x - 7, 0, 14, 128);
+      g.fillStyle = 'rgba(218, 232, 255, 0.85)';
+      g.fillRect(x - 3, 0, 6, 128);
+    }
+  }
+
+  // Edge guard highlight stripes
+  g.fillStyle = 'rgba(186, 208, 255, 0.72)';
+  g.fillRect(4, 0, 8, 128);
+  g.fillRect(500, 0, 8, 128);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function createBoostChevronTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const g = c.getContext('2d');
+
+  g.fillStyle = 'rgba(0, 229, 255, 0.28)';
+  g.fillRect(0, 0, 256, 256);
+
+  // Two bold glowing gold-cyan chevrons per tile
+  for (const yOff of [42, 170]) {
+    g.strokeStyle = '#fff59d';
+    g.lineWidth = 22;
+    g.lineCap = 'round';
+    g.lineJoin = 'round';
+    g.beginPath();
+    g.moveTo(36, yOff + 56);
+    g.lineTo(128, yOff);
+    g.lineTo(220, yOff + 56);
+    g.stroke();
+
+    g.strokeStyle = '#00e5ff';
+    g.lineWidth = 10;
+    g.beginPath();
+    g.moveTo(46, yOff + 60);
+    g.lineTo(128, yOff + 10);
+    g.lineTo(210, yOff + 60);
+    g.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+function createCheckerTexture(cols = 8, rows = 2) {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 64;
+  const g = c.getContext('2d');
+  const cw = c.width / cols;
+  const ch = c.height / rows;
+  for (let r = 0; r < rows; r++) {
+    for (let col = 0; col < cols; col++) {
+      g.fillStyle = (r + col) % 2 === 0 ? '#ffffff' : '#18204a';
+      g.fillRect(col * cw, r * ch, cw + 0.5, ch + 0.5);
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function createSoftShadowTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const g = c.getContext('2d');
+  const rad = g.createRadialGradient(128, 128, 12, 128, 128, 124);
+  rad.addColorStop(0, 'rgba(30, 52, 12, 0.36)');
+  rad.addColorStop(0.55, 'rgba(30, 52, 12, 0.16)');
+  rad.addColorStop(1, 'rgba(30, 52, 12, 0)');
+  g.fillStyle = rad;
+  g.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+}
+
+/* ============================================================================
+ * 3D Geometry Builders (Track Ribbon, Suction Cups, Foam Blocks, Toy Cars)
+ * ========================================================================== */
+
+/**
+ * Sweeps a 2D cross-section profile [(localZ, localN), ...] along track.samples
+ * to build a closed, shaded 3D ribbon BufferGeometry.
+ */
+function buildSweptRibbonGeometry(samples, zOffsets, profile, uCoords) {
+  const nSamples = samples.length;
+  const nProf = profile.length;
+  const positions = new Float32Array(nSamples * nProf * 3);
+  const uvs = new Float32Array(nSamples * nProf * 2);
+  const indices = [];
+
+  for (let i = 0; i < nSamples; i++) {
+    const s = samples[i];
+    const zBase = zOffsets[i];
+    for (let j = 0; j < nProf; j++) {
+      const idx = i * nProf + j;
+      const [pz, pn] = profile[j];
+      positions[idx * 3] = s.x + s.nx * pn;
+      positions[idx * 3 + 1] = s.y + s.ny * pn;
+      positions[idx * 3 + 2] = zBase + pz;
+
+      uvs[idx * 2] = uCoords ? uCoords[j] : j / Math.max(1, nProf - 1);
+      uvs[idx * 2 + 1] = s.s * 0.45;
+    }
+  }
+
+  for (let i = 0; i < nSamples - 1; i++) {
+    for (let j = 0; j < nProf - 1; j++) {
+      const a = i * nProf + j;
+      const b = (i + 1) * nProf + j;
+      const c = (i + 1) * nProf + (j + 1);
+      const d = i * nProf + (j + 1);
+      indices.push(a, b, c, a, c, d);
+    }
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geom.setIndex(indices);
+  geom.computeVertexNormals();
+  return geom;
+}
+
+function buildOverlayStripGeometry(samples, zOffsets, startIdx, endIdx, halfW, normalOffset, vScale = 1.6) {
+  const count = endIdx - startIdx + 1;
+  if (count < 2) return null;
+  const positions = new Float32Array(count * 2 * 3);
+  const uvs = new Float32Array(count * 2 * 2);
+  const indices = [];
+
+  for (let k = 0; k < count; k++) {
+    const i = startIdx + k;
+    const s = samples[i];
+    const zBase = zOffsets[i];
+    const px = s.x + s.nx * normalOffset;
+    const py = s.y + s.ny * normalOffset;
+
+    const v0 = k * 2;
+    const v1 = k * 2 + 1;
+    positions[v0 * 3] = px;
+    positions[v0 * 3 + 1] = py;
+    positions[v0 * 3 + 2] = zBase - halfW;
+    uvs[v0 * 2] = 0;
+    uvs[v0 * 2 + 1] = (s.s - samples[startIdx].s) * vScale;
+
+    positions[v1 * 3] = px;
+    positions[v1 * 3 + 1] = py;
+    positions[v1 * 3 + 2] = zBase + halfW;
+    uvs[v1 * 2] = 1;
+    uvs[v1 * 2 + 1] = (s.s - samples[startIdx].s) * vScale;
+  }
+
+  for (let k = 0; k < count - 1; k++) {
+    const a = k * 2;
+    const b = k * 2 + 1;
+    const c = (k + 1) * 2 + 1;
+    const d = (k + 1) * 2;
+    indices.push(a, d, c, a, c, b);
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geom.setIndex(indices);
+  geom.computeVertexNormals();
+  return geom;
+}
+
+function buildBeveledBlockGeometry(w, h, depth) {
+  const bevel = Math.min(0.035, w * 0.08, h * 0.08);
+  const iw = Math.max(0.05, w - bevel * 2);
+  const ih = Math.max(0.05, h - bevel * 2);
+  const shape = new THREE.Shape();
+  shape.moveTo(-iw * 0.5, -ih * 0.5);
+  shape.lineTo(iw * 0.5, -ih * 0.5);
+  shape.lineTo(iw * 0.5, ih * 0.5);
+  shape.lineTo(-iw * 0.5, ih * 0.5);
+  shape.closePath();
+
+  const geom = new THREE.ExtrudeGeometry(shape, {
+    depth: Math.max(0.1, depth - bevel * 2),
+    bevelEnabled: true,
+    bevelSegments: 2,
+    steps: 1,
+    bevelSize: bevel,
+    bevelThickness: bevel,
+  });
+  geom.center();
+  return geom;
+}
+
+function buildSuctionCupGeometry() {
+  // Authentic translucent silicone suction cup profile (y = 0 at base rim, y = +0.16 at track stem)
+  const pts = [
+    new THREE.Vector2(0.001, 0.0),
+    new THREE.Vector2(0.115, 0.0),
+    new THREE.Vector2(0.12, 0.015),
+    new THREE.Vector2(0.085, 0.065),
+    new THREE.Vector2(0.042, 0.105),
+    new THREE.Vector2(0.036, 0.155),
+    new THREE.Vector2(0.001, 0.155),
+  ];
+  return new THREE.LatheGeometry(pts, 18);
+}
+
+/**
+ * Builds a detailed, glossy multi-part 3D toy sports car group.
+ * Local space: +X forward, +Y up (bottom of wheels at y = 0), Z width.
+ */
+function buildToyCarMesh(car) {
+  const root = new THREE.Group();
+  const len = 0.68;
+  const halfL = len * 0.5;
+  const bodyW = 0.25;
+  const wheelR = 0.085;
+  const wheelT = 0.058;
+
+  const paintMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(car.color || '#e53935'),
+    metalness: 0.24,
+    roughness: 0.16,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.08,
+  });
+
+  const accentMat = new THREE.MeshPhysicalMaterial({
+    color: new THREE.Color(car.accent || '#ffffff'),
+    metalness: 0.15,
+    roughness: 0.2,
+    clearcoat: 0.85,
+  });
+
+  const darkTrimMat = new THREE.MeshStandardMaterial({
+    color: 0x1e2530,
+    roughness: 0.55,
+    metalness: 0.2,
+  });
+
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x101924,
+    roughness: 0.06,
+    metalness: 0.15,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+  });
+
+  // 1. Sleek sculpted sports-car chassis (side silhouette extruded across bodyW)
+  const chassisShape = new THREE.Shape();
+  chassisShape.moveTo(-halfL, wheelR * 0.58);
+  chassisShape.lineTo(-halfL * 1.02, 0.17);
+  chassisShape.quadraticCurveTo(-halfL * 0.72, 0.21, -halfL * 0.42, 0.23);
+  chassisShape.quadraticCurveTo(0.02, 0.25, halfL * 0.48, 0.19);
+  chassisShape.quadraticCurveTo(halfL * 0.88, 0.15, halfL * 1.02, 0.09);
+  chassisShape.lineTo(halfL * 0.96, wheelR * 0.52);
+  chassisShape.closePath();
+
+  const chassisGeom = new THREE.ExtrudeGeometry(chassisShape, {
+    depth: bodyW - 0.03,
+    bevelEnabled: true,
+    bevelSegments: 3,
+    steps: 1,
+    bevelSize: 0.018,
+    bevelThickness: 0.018,
+  });
+  chassisGeom.translate(0, 0, -(bodyW - 0.03) * 0.5);
+  const chassis = new THREE.Mesh(chassisGeom, paintMat);
+  chassis.castShadow = true;
+  chassis.receiveShadow = true;
+  root.add(chassis);
+
+  // 2. Dark tinted wrap-around aerodynamic cockpit canopy
+  const canopyShape = new THREE.Shape();
+  canopyShape.moveTo(-halfL * 0.5, 0.19);
+  canopyShape.quadraticCurveTo(-halfL * 0.16, 0.33, halfL * 0.18, 0.31);
+  canopyShape.quadraticCurveTo(halfL * 0.42, 0.27, halfL * 0.52, 0.18);
+  canopyShape.closePath();
+
+  const canopyGeom = new THREE.ExtrudeGeometry(canopyShape, {
+    depth: bodyW * 0.72,
+    bevelEnabled: true,
+    bevelSegments: 2,
+    steps: 1,
+    bevelSize: 0.014,
+    bevelThickness: 0.014,
+  });
+  canopyGeom.translate(0, 0, -(bodyW * 0.72) * 0.5);
+  const canopy = new THREE.Mesh(canopyGeom, glassMat);
+  canopy.castShadow = true;
+  root.add(canopy);
+
+  // 3. Glossy center racing stripe along hood
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(len * 0.46, 0.012, bodyW * 0.28), accentMat);
+  stripe.position.set(halfL * 0.38, 0.195, 0);
+  stripe.rotation.z = -0.16;
+  root.add(stripe);
+
+  // 4. Rear aerodynamic spoiler wing + dual struts
+  const strutGeom = new THREE.BoxGeometry(0.032, 0.095, 0.018);
+  for (const sz of [-bodyW * 0.3, bodyW * 0.3]) {
+    const strut = new THREE.Mesh(strutGeom, darkTrimMat);
+    strut.position.set(-halfL * 0.86, 0.22, sz);
+    strut.rotation.z = 0.24;
+    root.add(strut);
+  }
+  const wing = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.02, bodyW * 1.08), paintMat);
+  wing.position.set(-halfL * 0.92, 0.275, 0);
+  wing.rotation.z = 0.14;
+  wing.castShadow = true;
+  root.add(wing);
+
+  // 5. Glowing LED headlights & taillights
+  const headMat = new THREE.MeshStandardMaterial({
+    color: 0xfffde7,
+    emissive: 0xfff59d,
+    emissiveIntensity: 1.3,
+    roughness: 0.1,
+  });
+  const tailMat = new THREE.MeshStandardMaterial({
+    color: 0xff5252,
+    emissive: 0xff1744,
+    emissiveIntensity: 1.2,
+    roughness: 0.2,
+  });
+
+  const headGeom = new THREE.SphereGeometry(0.026, 10, 8);
+  const tailGeom = new THREE.BoxGeometry(0.02, 0.03, 0.055);
+  for (const sz of [-bodyW * 0.34, bodyW * 0.34]) {
+    const hl = new THREE.Mesh(headGeom, headMat);
+    hl.scale.set(1.2, 0.7, 1.0);
+    hl.position.set(halfL * 0.96, 0.115, sz);
+    root.add(hl);
+
+    const tl = new THREE.Mesh(tailGeom, tailMat);
+    tl.position.set(-halfL * 1.01, 0.145, sz);
+    root.add(tl);
+  }
+
+  // 6. Four detailed spinning wheels (rubber tire + metallic alloy rim + spokes)
+  const tireMat = new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.85, metalness: 0.05 });
+  const rimMat = new THREE.MeshStandardMaterial({ color: 0xdce4ea, roughness: 0.22, metalness: 0.85 });
+  const tireGeom = new THREE.CylinderGeometry(wheelR, wheelR, wheelT, 18);
+  tireGeom.rotateX(Math.PI * 0.5);
+  const rimGeom = new THREE.CylinderGeometry(wheelR * 0.56, wheelR * 0.56, wheelT + 0.008, 12);
+  rimGeom.rotateX(Math.PI * 0.5);
+  const spokeGeom = new THREE.BoxGeometry(wheelR * 1.02, 0.016, wheelT + 0.014);
+
+  const wheels = [];
+  const wheelCoords = [
+    [-halfL * 0.62, wheelR, bodyW * 0.52],
+    [-halfL * 0.62, wheelR, -bodyW * 0.52],
+    [halfL * 0.62, wheelR, bodyW * 0.52],
+    [halfL * 0.62, wheelR, -bodyW * 0.52],
+  ];
+  for (const [wx, wy, wz] of wheelCoords) {
+    const wGroup = new THREE.Group();
+    wGroup.position.set(wx, wy, wz);
+    const tire = new THREE.Mesh(tireGeom, tireMat);
+    tire.castShadow = true;
+    wGroup.add(tire);
+    wGroup.add(new THREE.Mesh(rimGeom, rimMat));
+    const sp1 = new THREE.Mesh(spokeGeom, darkTrimMat);
+    const sp2 = new THREE.Mesh(spokeGeom, darkTrimMat);
+    sp2.rotation.z = Math.PI * 0.5;
+    wGroup.add(sp1, sp2);
+    root.add(wGroup);
+    wheels.push(wGroup);
+  }
+
+  // 7. 3D Turbo exhaust flame cone (hidden unless boosting)
+  const flameGroup = new THREE.Group();
+  flameGroup.position.set(-halfL * 1.04, 0.11, 0);
+  const outerFlameGeom = new THREE.ConeGeometry(0.068, 0.42, 12);
+  outerFlameGeom.rotateZ(Math.PI * 0.5);
+  outerFlameGeom.translate(-0.21, 0, 0);
+  const outerFlame = new THREE.Mesh(
+    outerFlameGeom,
+    new THREE.MeshBasicMaterial({
+      color: 0xff7043,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+  const innerFlameGeom = new THREE.ConeGeometry(0.038, 0.26, 10);
+  innerFlameGeom.rotateZ(Math.PI * 0.5);
+  innerFlameGeom.translate(-0.13, 0, 0);
+  const innerFlame = new THREE.Mesh(
+    innerFlameGeom,
+    new THREE.MeshBasicMaterial({
+      color: 0xfff59d,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+  flameGroup.add(outerFlame, innerFlame);
+  flameGroup.visible = false;
+  root.add(flameGroup);
+
+  return { root, wheels, flameGroup };
+}
+
+function buildGhostCarMesh(car) {
+  const group = new THREE.Group();
+  const mat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(car.accent || '#ffffff'),
+    transparent: true,
+    opacity: 0.38,
+    wireframe: false,
+    depthWrite: false,
+  });
+  const box = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.22, 0.28), mat);
+  box.position.set(0, 0.13, 0);
+  group.add(box);
+
+  const wire = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(0.68, 0.24, 0.3)),
+    new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85 })
+  );
+  wire.position.set(0, 0.13, 0);
+  group.add(wire);
+
+  // Cute floating downward indicator cone above unplaced slot
+  const arrow = new THREE.Mesh(
+    new THREE.ConeGeometry(0.09, 0.2, 8),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 })
+  );
+  arrow.rotation.z = Math.PI;
+  arrow.position.set(0, 0.48, 0);
+  group.add(arrow);
+
+  return { group, mat, arrow };
+}
+
+/* ============================================================================
+ * Main Renderer Export
+ * ========================================================================== */
 
 export function createRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
   let width = 800;
   let height = 500;
   let dpr = 1;
 
-  // Camera state (world center x, y, and pixels-per-meter scale)
-  const cam = {
-    x: 4,
-    y: 1.5,
-    scale: 80,
-    initialized: false,
-    shakeX: 0,
-    shakeY: 0,
-    shakeDecay: 0,
+  // WebGLRenderer
+  const webgl = new THREE.WebGLRenderer({
+    canvas,
+    antialias: true,
+    powerPreference: 'high-performance',
+    alpha: false,
+  });
+  webgl.shadowMap.enabled = true;
+  webgl.shadowMap.type = THREE.PCFSoftShadowMap;
+  webgl.toneMapping = THREE.ACESFilmicToneMapping;
+  webgl.toneMappingExposure = 1.06;
+  webgl.outputColorSpace = THREE.SRGBColorSpace;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#dceec2');
+  scene.fog = new THREE.Fog('#dceec2', 34, 74);
+
+  const camera = new THREE.PerspectiveCamera(36, width / height, 0.2, 120);
+  camera.position.set(6, 4.5, 16);
+
+  // --- Sunlit Playroom Lighting Rig ---
+  const hemiLight = new THREE.HemisphereLight(0xfffdf6, 0x7cb342, 1.0);
+  scene.add(hemiLight);
+
+  const sunLight = new THREE.DirectionalLight(0xfff7e6, 1.65);
+  sunLight.position.set(10, 18, 13);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.camera.near = 2;
+  sunLight.shadow.camera.far = 48;
+  sunLight.shadow.camera.left = -16;
+  sunLight.shadow.camera.right = 16;
+  sunLight.shadow.camera.top = 14;
+  sunLight.shadow.camera.bottom = -10;
+  sunLight.shadow.bias = -0.0004;
+  sunLight.shadow.normalBias = 0.025;
+  scene.add(sunLight);
+  scene.add(sunLight.target);
+
+  const fillLight = new THREE.DirectionalLight(0xdbeafe, 0.55);
+  fillLight.position.set(-10, 9, 8);
+  scene.add(fillLight);
+
+  const rimLight = new THREE.DirectionalLight(0xfff9c4, 0.42);
+  rimLight.position.set(4, 11, -12);
+  scene.add(rimLight);
+
+  // --- Coherent Playroom Environment (Wood Tabletop + Lime-Green EVA Playmat + Backdrop) ---
+  const envGroup = new THREE.Group();
+  scene.add(envGroup);
+
+  const woodTex = createWoodTexture();
+  const tabletop = new THREE.Mesh(
+    new THREE.BoxGeometry(72, 0.3, 44),
+    new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.62, metalness: 0.04 })
+  );
+  tabletop.position.set(6, -0.22, 0);
+  tabletop.receiveShadow = true;
+  envGroup.add(tabletop);
+
+  const matFoamTex = createFoamGrainTexture('#8bc34a', 'rgba(82,126,34,0.16)', 'rgba(205,235,148,0.18)');
+  const playmat = new THREE.Mesh(
+    new THREE.BoxGeometry(36, 0.08, 15.5),
+    new THREE.MeshStandardMaterial({
+      color: 0x8bc34a,
+      map: matFoamTex,
+      roughness: 0.82,
+      metalness: 0.01,
+    })
+  );
+  playmat.position.set(6, -0.04, -0.6);
+  playmat.receiveShadow = true;
+  envGroup.add(playmat);
+
+  // Soft sunlit playroom wall backdrop behind the playmat
+  const wallTex = createPlayroomWallTexture();
+  const backWall = new THREE.Mesh(
+    new THREE.PlaneGeometry(86, 36),
+    new THREE.MeshBasicMaterial({ map: wallTex, depthWrite: false })
+  );
+  backWall.position.set(6, 12, -14);
+  envGroup.add(backWall);
+
+  // Reusable shared textures & materials for track elements
+  const blockFoamTex = createFoamGrainTexture('#78b83a', 'rgba(56,96,22,0.18)', 'rgba(196,232,140,0.2)');
+  const blockMat = new THREE.MeshStandardMaterial({
+    color: 0x76b838,
+    map: blockFoamTex,
+    roughness: 0.84,
+    metalness: 0.02,
+  });
+
+  const suctionCupGeom = buildSuctionCupGeometry();
+  const suctionCupMat = new THREE.MeshPhysicalMaterial({
+    color: 0xf4f8ff,
+    transparent: true,
+    opacity: 0.82,
+    roughness: 0.16,
+    metalness: 0.02,
+    clearcoat: 0.9,
+    clearcoatRoughness: 0.12,
+  });
+
+  const boostChevronTex = createBoostChevronTexture();
+  const boostPadMat = new THREE.MeshBasicMaterial({
+    map: boostChevronTex,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+
+  const checkerTex = createCheckerTexture(8, 2);
+  const finishStripMat = new THREE.MeshStandardMaterial({
+    map: checkerTex,
+    roughness: 0.35,
+    side: THREE.DoubleSide,
+  });
+  const finishFlagTex = createCheckerTexture(6, 3);
+  const finishFlagMat = new THREE.MeshStandardMaterial({
+    map: finishFlagTex,
+    roughness: 0.45,
+    side: THREE.DoubleSide,
+  });
+
+  // Dynamic scene groups
+  const trackGroup = new THREE.Group();
+  scene.add(trackGroup);
+
+  const carsGroup = new THREE.Group();
+  scene.add(carsGroup);
+
+  const particlesGroup = new THREE.Group();
+  scene.add(particlesGroup);
+
+  // --- Large Immersed Photorealistic Avatar (3 Poses + Fallback) ---
+  const avatarGroup = new THREE.Group();
+  scene.add(avatarGroup);
+
+  const texLoader = new THREE.TextureLoader();
+  const poseTextures = {
+    idle: null,
+    placing: null,
+    cheering: null,
+    fallback: null,
   };
 
+  function makeAvatarPoseMesh() {
+    const geom = new THREE.PlaneGeometry(1, 1);
+    geom.translate(0, 0.5, 0); // pivot at bottom-center so she sits cleanly on the playmat!
+    const mat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      alphaTest: 0.02,
+      side: THREE.DoubleSide,
+      color: 0xfffef8,
+      depthWrite: true,
+    });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.visible = false;
+    return mesh;
+  }
+
+  const avatarMeshes = {
+    idle: makeAvatarPoseMesh(),
+    placing: makeAvatarPoseMesh(),
+    cheering: makeAvatarPoseMesh(),
+  };
+  avatarGroup.add(avatarMeshes.idle, avatarMeshes.placing, avatarMeshes.cheering);
+
+  // Soft ground contact shadow under her seated torso on the playmat
+  const avatarShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(5.6, 2.2),
+    new THREE.MeshBasicMaterial({
+      map: createSoftShadowTexture(),
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    })
+  );
+  avatarShadow.rotation.x = -Math.PI * 0.5;
+  avatarShadow.position.set(0, 0.015, 0.25);
+  avatarGroup.add(avatarShadow);
+
+  function loadPoseTexture(key, url) {
+    texLoader.load(
+      url,
+      (tex) => {
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = 4;
+        poseTextures[key] = tex;
+        syncAvatarTextures();
+      },
+      undefined,
+      () => {
+        // Missing asset handled gracefully by fallback
+      }
+    );
+  }
+
+  function syncAvatarTextures() {
+    const fallback = poseTextures.idle || poseTextures.fallback;
+    for (const key of ['idle', 'placing', 'cheering']) {
+      const tex = poseTextures[key] || fallback;
+      const mesh = avatarMeshes[key];
+      if (tex && mesh.material.map !== tex) {
+        mesh.material.map = tex;
+        mesh.material.needsUpdate = true;
+      }
+    }
+  }
+
+  loadPoseTexture('idle', './assets/girl-idle.png');
+  loadPoseTexture('placing', './assets/girl-placing.png');
+  loadPoseTexture('cheering', './assets/girl-cheering.png');
+  loadPoseTexture('fallback', './assets/avatar-cutout.png');
+
+  // --- Camera, Orbit Drag, & Raycaster State ---
+  const camState = {
+    targetX: 6,
+    targetY: 2.6,
+    targetZ: 0,
+    posX: 6,
+    posY: 4.5,
+    posZ: 16,
+    initialized: false,
+    shakeDecay: 0,
+    orbitYaw: 0,
+    orbitPitch: 0,
+    dragging: false,
+    lastPtrX: 0,
+    lastPtrY: 0,
+  };
+
+  const raycaster = new THREE.Raycaster();
+  const trackPlaneZ0 = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+  const pointerNDC = new THREE.Vector2();
+  const hitPoint = new THREE.Vector3();
+
+  // Gentle 3D tilt/orbit on drag without blocking clicks on the start ramp
+  if (canvas && typeof canvas.addEventListener === 'function') {
+    canvas.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      camState.dragging = true;
+      camState.lastPtrX = e.clientX;
+      camState.lastPtrY = e.clientY;
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!camState.dragging) return;
+      const dx = e.clientX - camState.lastPtrX;
+      const dy = e.clientY - camState.lastPtrY;
+      camState.lastPtrX = e.clientX;
+      camState.lastPtrY = e.clientY;
+      camState.orbitYaw = clamp(camState.orbitYaw - dx * 0.0022, -0.26, 0.26);
+      camState.orbitPitch = clamp(camState.orbitPitch + dy * 0.0018, -0.1, 0.18);
+    });
+    window.addEventListener('pointerup', () => {
+      camState.dragging = false;
+    });
+  }
+
+  // --- Track, Car, Avatar & Particle State ---
   let time = 0;
   let cachedTrack = null;
   let cachedZOffsets = new Float32Array(0);
+  let cachedTrackTex = null;
+  const finishFlags = [];
 
-  // Particle system (boost flames, sparkles, confetti)
-  const particles = [];
+  const carRegistry = new Map(); // id -> { mesh, ghost }
   const finishedCarIds = new Set();
   const loopSparkledCarIds = new Set();
   const placedCarIds = new Set();
   let lastPhase = null;
 
-  // User avatar cutout (loaded gracefully; renders normally if loading/missing)
-  const avatarImg = typeof Image !== 'undefined' ? new Image() : null;
-  let avatarLoaded = false;
-  if (avatarImg) {
-    avatarImg.onload = () => {
-      avatarLoaded = avatarImg.naturalWidth > 0 && avatarImg.naturalHeight > 0;
-    };
-    avatarImg.onerror = () => {
-      avatarLoaded = false;
-    };
-    avatarImg.src = './assets/avatar-cutout.png';
-  }
-
-  // Avatar animation state (idle breathing, lean, car placement arm, loop/finish cheer)
   const avatarAnim = {
-    lean: 0,
-    bounceY: 0,
-    cheerTimer: 0,
-    cheerDuration: 0.9,
-    cheerIntensity: 0.2,
     placeTimer: 0,
-    placeDuration: 0.68,
+    placeDuration: 0.78,
     placeCarId: null,
     placeTarget: null,
     placeSnapSparkled: false,
-    lastLayout: null,
+    cheerTimer: 0,
+    cheerDuration: 1.0,
+    cheerIntensity: 0.24,
+    yaw: 0,
+    idleWeight: 1,
+    placingWeight: 0,
+    cheeringWeight: 0,
   };
 
-  function resize() {
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(1, Math.round(rect.width || canvas.clientWidth || window.innerWidth || 800));
-    const cssH = Math.max(1, Math.round(rect.height || canvas.clientHeight || window.innerHeight || 500));
-    const nextDpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  // Lightweight 3D particle pool (confetti, boost flames, snap & loop sparkles)
+  const particles = [];
+  const particleGeomBox = new THREE.BoxGeometry(0.11, 0.06, 0.015);
+  const particleGeomSpark = new THREE.OctahedronGeometry(0.065, 0);
 
-    if (cssW !== width || cssH !== height || nextDpr !== dpr) {
-      width = cssW;
-      height = cssH;
-      dpr = nextDpr;
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
+  function spawnParticle(opts) {
+    if (particles.length > 180) {
+      const oldest = particles.shift();
+      particlesGroup.remove(oldest.mesh);
+      oldest.mesh.material.dispose();
     }
-  }
-
-  function proj(wx, wy, wz = 0) {
-    return {
-      x: (wx + wz * DEPTH_X - cam.x) * cam.scale + width * 0.5 + cam.shakeX,
-      y: height * 0.5 - (wy + wz * DEPTH_Y - cam.y) * cam.scale + cam.shakeY,
-    };
-  }
-
-  function screenToWorld(px, py) {
-    const wx = (px - width * 0.5 - cam.shakeX) / cam.scale + cam.x;
-    const wy = cam.y - (py - height * 0.5 - cam.shakeY) / cam.scale;
-    return { x: wx, y: wy };
-  }
-
-  function ensureTrackCache(track) {
-    if (track !== cachedTrack) {
-      cachedTrack = track;
-      cachedZOffsets = computeTrackDepthProfile(track);
-    }
-  }
-
-  function computeOverviewTarget(track) {
-    const bounds = track?.bounds || { minX: 0, maxX: 10, minY: 0, maxY: 4 };
-    const padX = 0.85;
-    const padTop = 0.75;
-    const padBottom = 0.45;
-    const worldW = Math.max(2, bounds.maxX - bounds.minX + padX * 2);
-    const worldH = Math.max(1.5, bounds.maxY - Math.min(0, bounds.minY) + padTop + padBottom);
-
-    // Reserve clean screen margins for top HUD & bottom controls
-    const usableW = width * 0.88;
-    const usableH = height * 0.68;
-    const scale = Math.min(usableW / worldW, usableH / worldH);
-
-    const cx = (bounds.minX + bounds.maxX) * 0.5 + 0.1;
-    const cy = (Math.min(0, bounds.minY) + bounds.maxY) * 0.5 + 0.08;
-    return { x: cx, y: cy, scale };
-  }
-
-  function updateCamera(state, track, uiState, dt) {
-    const overview = computeOverviewTarget(track);
-    const mode = uiState?.cameraMode || 'auto';
-
-    let target = overview;
-
-    if (mode === 'auto' && state && state.phase === 'racing') {
-      const activeCars = (state.cars || []).filter((c) => c.placed && !c.fellOff);
-      if (activeCars.length > 0) {
-        let minX = Infinity;
-        let maxX = -Infinity;
-        let minY = Infinity;
-        let maxY = -Infinity;
-
-        for (const c of activeCars) {
-          minX = Math.min(minX, c.x);
-          maxX = Math.max(maxX, c.x);
-          minY = Math.min(minY, c.y);
-          maxY = Math.max(maxY, c.y);
-
-          // Look ahead along track so upcoming loop or finish stays nicely framed
-          if (track?.sampleAt && !c.finished) {
-            const ahead = track.sampleAt(Math.min(track.length, c.s + 2.2));
-            if (ahead) {
-              minX = Math.min(minX, ahead.x);
-              maxX = Math.max(maxX, ahead.x);
-              minY = Math.min(minY, ahead.y);
-              maxY = Math.max(maxY, ahead.y);
-            }
-          }
-        }
-
-        const spanW = Math.max(3.6, maxX - minX + 2.8);
-        const spanH = Math.max(2.4, maxY - minY + 2.2);
-        const desiredScale = Math.min((width * 0.84) / spanW, (height * 0.66) / spanH);
-        const clampedScale = clamp(desiredScale, overview.scale * 0.96, overview.scale * 1.55);
-
-        const targetX = clamp(
-          (minX + maxX) * 0.5,
-          overview.x - (track.bounds.maxX - track.bounds.minX) * 0.35,
-          overview.x + (track.bounds.maxX - track.bounds.minX) * 0.35
-        );
-        const targetY = clamp(
-          (minY + maxY) * 0.5 + 0.15,
-          overview.y - 0.8,
-          overview.y + 1.4
-        );
-
-        target = { x: targetX, y: targetY, scale: clampedScale };
-      }
-    }
-
-    if (!cam.initialized) {
-      cam.x = target.x;
-      cam.y = target.y;
-      cam.scale = target.scale;
-      cam.initialized = true;
-    } else {
-      const smooth = 1 - Math.exp(-4.2 * dt);
-      cam.x = lerp(cam.x, target.x, smooth);
-      cam.y = lerp(cam.y, target.y, smooth);
-      cam.scale = lerp(cam.scale, target.scale, smooth);
-    }
-
-    // Screen shake handling
-    const inputShake = uiState?.shake || 0;
-    if (inputShake > cam.shakeDecay) {
-      cam.shakeDecay = inputShake;
-    }
-    if (cam.shakeDecay > 0.001) {
-      const mag = Math.min(14, cam.shakeDecay * 10);
-      cam.shakeX = (Math.random() * 2 - 1) * mag;
-      cam.shakeY = (Math.random() * 2 - 1) * mag;
-      cam.shakeDecay = Math.max(0, cam.shakeDecay - dt * 3.2);
-    } else {
-      cam.shakeX = 0;
-      cam.shakeY = 0;
-      cam.shakeDecay = 0;
-    }
-  }
-
-  function spawnConfetti(wx, wy, wz) {
-    for (let i = 0; i < 48; i++) {
-      const ang = Math.PI * 0.15 + Math.random() * Math.PI * 0.7;
-      const spd = 1.6 + Math.random() * 3.4;
-      particles.push({
-        type: 'confetti',
-        x: wx + (Math.random() - 0.5) * 0.25,
-        y: wy + 0.15 + Math.random() * 0.2,
-        z: wz + (Math.random() - 0.5) * 0.3,
-        vx: Math.cos(ang) * spd * (Math.random() < 0.5 ? 1 : -1) * 0.7,
-        vy: Math.sin(ang) * spd + 0.6,
-        rot: Math.random() * Math.PI * 2,
-        vrot: (Math.random() - 0.5) * 14,
-        size: 4 + Math.random() * 5,
-        color: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
-        life: 1.4 + Math.random() * 1.1,
-        maxLife: 2.4,
-      });
-    }
-  }
-
-  function spawnBoostParticle(car, wz) {
-    const backX = car.x - Math.cos(car.angle) * 0.24;
-    const backY = car.y - Math.sin(car.angle) * 0.24 + 0.04;
-    const spread = (Math.random() - 0.5) * 0.45;
-    const spd = 1.6 + Math.random() * 1.8;
-    particles.push({
-      type: 'flame',
-      x: backX,
-      y: backY,
-      z: wz,
-      vx: -Math.cos(car.angle + spread) * spd,
-      vy: -Math.sin(car.angle + spread) * spd,
-      size: 4 + Math.random() * 5,
-      color: Math.random() < 0.45 ? '#fff59d' : Math.random() < 0.7 ? '#ff9800' : '#00e5ff',
-      life: 0.18 + Math.random() * 0.14,
-      maxLife: 0.32,
+    const isConfetti = opts.type === 'confetti';
+    const mat = new THREE.MeshBasicMaterial({
+      color: opts.color,
+      transparent: true,
+      opacity: 1,
+      side: THREE.DoubleSide,
     });
-  }
+    const mesh = new THREE.Mesh(isConfetti ? particleGeomBox : particleGeomSpark, mat);
+    mesh.position.set(opts.x, opts.y, opts.z);
+    mesh.scale.setScalar(opts.scale || 1);
+    particlesGroup.add(mesh);
 
-  function spawnLoopSparkle(car, wz) {
-    for (let i = 0; i < 14; i++) {
-      const ang = (Math.PI * 2 * i) / 14 + Math.random() * 0.3;
-      const spd = 0.9 + Math.random() * 1.6;
-      particles.push({
-        type: 'spark',
-        x: car.x,
-        y: car.y + 0.08,
-        z: wz,
-        vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd,
-        size: 3 + Math.random() * 3,
-        color: i % 2 === 0 ? '#fff59d' : '#80d8ff',
-        life: 0.45 + Math.random() * 0.25,
-        maxLife: 0.7,
-      });
-    }
+    particles.push({
+      mesh,
+      type: opts.type,
+      vx: opts.vx,
+      vy: opts.vy,
+      vz: opts.vz,
+      rx: (Math.random() - 0.5) * 12,
+      ry: (Math.random() - 0.5) * 12,
+      life: opts.life,
+      maxLife: opts.life,
+    });
   }
 
   function spawnSnapSparkles(wx, wy, wz) {
     for (let i = 0; i < 16; i++) {
-      const ang = (Math.PI * 2 * i) / 16 + Math.random() * 0.25;
-      const spd = 0.7 + Math.random() * 1.45;
-      particles.push({
+      const a = (Math.PI * 2 * i) / 16 + Math.random() * 0.25;
+      const spd = 1.1 + Math.random() * 1.6;
+      spawnParticle({
         type: 'spark',
         x: wx,
-        y: wy + 0.08,
+        y: wy + 0.14,
         z: wz,
-        vx: Math.cos(ang) * spd,
-        vy: Math.sin(ang) * spd + 0.35,
-        size: 3.2 + Math.random() * 3.2,
-        color: i % 3 === 0 ? '#ffffff' : i % 3 === 1 ? '#fff176' : '#80d8ff',
-        life: 0.36 + Math.random() * 0.22,
-        maxLife: 0.58,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd + 0.5,
+        vz: (Math.random() - 0.5) * 1.2,
+        color: i % 3 === 0 ? 0xffffff : i % 3 === 1 ? 0xfff176 : 0x80d8ff,
+        scale: 0.9 + Math.random() * 0.6,
+        life: 0.45 + Math.random() * 0.22,
       });
     }
   }
+
+  function spawnLoopSparkles(wx, wy, wz) {
+    for (let i = 0; i < 14; i++) {
+      const a = (Math.PI * 2 * i) / 14;
+      const spd = 1.2 + Math.random() * 1.8;
+      spawnParticle({
+        type: 'spark',
+        x: wx,
+        y: wy + 0.1,
+        z: wz,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        vz: (Math.random() - 0.5) * 1.4,
+        color: i % 2 === 0 ? 0xfff59d : 0x40c4ff,
+        scale: 1.0 + Math.random() * 0.5,
+        life: 0.5 + Math.random() * 0.25,
+      });
+    }
+  }
+
+  function spawnBoostEmber(car, wz) {
+    const bx = car.x - Math.cos(car.angle) * 0.36;
+    const by = car.y - Math.sin(car.angle) * 0.36 + 0.1;
+    const spd = 1.8 + Math.random() * 1.6;
+    spawnParticle({
+      type: 'flame',
+      x: bx,
+      y: by,
+      z: wz + (Math.random() - 0.5) * 0.08,
+      vx: -Math.cos(car.angle) * spd + (Math.random() - 0.5) * 0.6,
+      vy: -Math.sin(car.angle) * spd + (Math.random() - 0.5) * 0.6,
+      vz: (Math.random() - 0.5) * 0.4,
+      color: Math.random() < 0.45 ? 0xfff59d : Math.random() < 0.75 ? 0xff7043 : 0x00e5ff,
+      scale: 0.7 + Math.random() * 0.55,
+      life: 0.18 + Math.random() * 0.12,
+    });
+  }
+
+  function spawnConfettiBurst(wx, wy, wz) {
+    for (let i = 0; i < 42; i++) {
+      const ang = Math.PI * 0.2 + Math.random() * Math.PI * 0.6;
+      const spd = 2.0 + Math.random() * 3.8;
+      spawnParticle({
+        type: 'confetti',
+        x: wx + (Math.random() - 0.5) * 0.3,
+        y: wy + 0.3,
+        z: wz + (Math.random() - 0.5) * 0.5,
+        vx: Math.cos(ang) * spd * (Math.random() < 0.5 ? 1 : -1) * 0.85,
+        vy: Math.sin(ang) * spd + 1.0,
+        vz: (Math.random() - 0.5) * 2.4,
+        color: CONFETTI_HEX[i % CONFETTI_HEX.length],
+        scale: 1.0 + Math.random() * 0.8,
+        life: 1.6 + Math.random() * 1.1,
+      });
+    }
+  }
+
+  /* ==========================================================================
+   * Track Mesh Builder (rebuilt only when track reference changes)
+   * ======================================================================== */
+
+  function clearTrackMeshes() {
+    while (trackGroup.children.length > 0) {
+      const obj = trackGroup.children[0];
+      trackGroup.remove(obj);
+      obj.traverse((child) => {
+        if (child.geometry && child.geometry !== suctionCupGeom) {
+          child.geometry.dispose();
+        }
+        if (child.material && child.material !== blockMat && child.material !== suctionCupMat &&
+            child.material !== boostPadMat && child.material !== finishStripMat &&
+            child.material !== finishFlagMat) {
+          if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
+          else child.material.dispose();
+        }
+      });
+    }
+    if (cachedTrackTex) {
+      cachedTrackTex.dispose();
+      cachedTrackTex = null;
+    }
+    finishFlags.length = 0;
+  }
+
+  function rebuildTrackMeshes(track) {
+    clearTrackMeshes();
+    cachedTrack = track;
+    cachedZOffsets = computeTrackDepthProfile(track);
+    if (!track || !track.samples || track.samples.length < 2) return;
+
+    const samples = track.samples;
+    const laneCount = Math.max(1, track.laneCount || 2);
+    const halfW = (laneCount * LANE_WIDTH) * 0.5 + TRACK_EDGE_PAD;
+
+    // Update playmat & tabletop center to align with track bounds
+    const bounds = track.bounds || { minX: 0, maxX: 14, minY: 0, maxY: 5 };
+    const cx = (bounds.minX + bounds.maxX) * 0.5;
+    playmat.position.x = cx;
+    tabletop.position.x = cx;
+    backWall.position.x = cx;
+    sunLight.position.set(cx + 5, 19, 13);
+    sunLight.target.position.set(cx, 2, 0);
+
+    // 1. 3D Beveled Green Foam Support Blocks
+    const blockDepth = halfW * 2 + 0.68;
+    for (const b of track.blocks || []) {
+      const geom = buildBeveledBlockGeometry(b.w, b.h, blockDepth);
+      const mesh = new THREE.Mesh(geom, blockMat);
+      mesh.position.set(b.x + b.w * 0.5, b.y + b.h * 0.5, 0);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      trackGroup.add(mesh);
+    }
+
+    // 2. 3D Royal-Blue Flexible PVC Track Ribbon (swept U-channel profile)
+    cachedTrackTex = createTrackDeckTexture(laneCount);
+    const deckMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      map: cachedTrackTex,
+      roughness: 0.26,
+      metalness: 0.04,
+      clearcoat: 0.65,
+      clearcoatRoughness: 0.2,
+      side: THREE.DoubleSide,
+    });
+
+    const sideWallMat = new THREE.MeshPhysicalMaterial({
+      color: 0x2b40a8,
+      roughness: 0.34,
+      metalness: 0.05,
+      clearcoat: 0.45,
+      side: THREE.DoubleSide,
+    });
+
+    // Top racing surface + raised outer guard walls
+    const innerW = halfW - TRACK_WALL_T;
+    const deckProfile = [
+      [-halfW, TRACK_WALL_H],
+      [-innerW, TRACK_WALL_H],
+      [-innerW, 0.002],
+      [innerW, 0.002],
+      [innerW, TRACK_WALL_H],
+      [halfW, TRACK_WALL_H],
+    ];
+    const deckU = [0, 0.04, 0.06, 0.94, 0.96, 1];
+    const deckGeom = buildSweptRibbonGeometry(samples, cachedZOffsets, deckProfile, deckU);
+    const deckMesh = new THREE.Mesh(deckGeom, deckMat);
+    deckMesh.castShadow = true;
+    deckMesh.receiveShadow = true;
+    trackGroup.add(deckMesh);
+
+    // Outer underside & thick side walls (gives genuine chunky flexible-track depth)
+    const hullProfile = [
+      [-halfW, TRACK_WALL_H],
+      [-halfW, -TRACK_THICKNESS],
+      [halfW, -TRACK_THICKNESS],
+      [halfW, TRACK_WALL_H],
+    ];
+    const hullGeom = buildSweptRibbonGeometry(samples, cachedZOffsets, hullProfile);
+    const hullMesh = new THREE.Mesh(hullGeom, sideWallMat);
+    hullMesh.castShadow = true;
+    hullMesh.receiveShadow = true;
+    trackGroup.add(hullMesh);
+
+    // 3. Start Line Strip
+    const startIdx = samples.findIndex((s) => s.s >= track.startS);
+    if (startIdx >= 1 && startIdx < samples.length - 1) {
+      const startGeom = buildOverlayStripGeometry(
+        samples,
+        cachedZOffsets,
+        Math.max(0, startIdx - 1),
+        Math.min(samples.length - 1, startIdx + 1),
+        innerW * 0.96,
+        0.012,
+        1
+      );
+      if (startGeom) {
+        const startMesh = new THREE.Mesh(
+          startGeom,
+          new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+        );
+        trackGroup.add(startMesh);
+      }
+    }
+
+    // 4. Boost Pad Animated Chevron Strips
+    let bStart = -1;
+    for (let i = 0; i <= samples.length; i++) {
+      const isBoost = i < samples.length && samples[i].boost;
+      if (isBoost && bStart === -1) {
+        bStart = i;
+      } else if (!isBoost && bStart !== -1) {
+        const bGeom = buildOverlayStripGeometry(
+          samples,
+          cachedZOffsets,
+          bStart,
+          i - 1,
+          innerW * 0.92,
+          0.014,
+          1.4
+        );
+        if (bGeom) {
+          trackGroup.add(new THREE.Mesh(bGeom, boostPadMat));
+        }
+        bStart = -1;
+      }
+    }
+
+    // 5. Checkered Finish Strip & 3D Finish Gantry Arch + Waving Flags
+    let finStart = -1;
+    let finEnd = -1;
+    for (let i = 0; i < samples.length; i++) {
+      if (samples[i].finish || Math.abs(samples[i].s - track.finishS) <= 0.16) {
+        if (finStart === -1) finStart = i;
+        finEnd = i;
+      }
+    }
+    if (finStart >= 0 && finEnd > finStart) {
+      const finGeom = buildOverlayStripGeometry(
+        samples,
+        cachedZOffsets,
+        finStart,
+        finEnd,
+        innerW * 0.98,
+        0.014,
+        1.8
+      );
+      if (finGeom) {
+        trackGroup.add(new THREE.Mesh(finGeom, finishStripMat));
+      }
+    }
+
+    if (track.sampleAt) {
+      const fin = track.sampleAt(track.finishS);
+      if (fin) {
+        const zFin = sampleDepthAtS(samples, cachedZOffsets, track.finishS);
+        const poleMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.3, metalness: 0.4 });
+        const poleGeom = new THREE.CylinderGeometry(0.032, 0.036, 1.05, 10);
+        const flagGeom = new THREE.PlaneGeometry(0.46, 0.26, 6, 1);
+        flagGeom.translate(0.23, 0, 0);
+
+        for (const side of [-1, 1]) {
+          const z = zFin + side * (halfW + 0.08);
+          const pole = new THREE.Mesh(poleGeom, poleMat);
+          pole.position.set(fin.x, fin.y + 0.5, z);
+          pole.castShadow = true;
+          trackGroup.add(pole);
+
+          const flag = new THREE.Mesh(flagGeom, finishFlagMat);
+          flag.position.set(fin.x, fin.y + 0.88, z);
+          trackGroup.add(flag);
+          finishFlags.push({ mesh: flag, side });
+        }
+
+        // Sleek checkered top crossbar connecting the two finish poles
+        const crossbar = new THREE.Mesh(
+          new THREE.BoxGeometry(0.08, 0.14, (halfW + 0.12) * 2),
+          finishFlagMat
+        );
+        crossbar.position.set(fin.x, fin.y + 1.04, zFin);
+        crossbar.castShadow = true;
+        trackGroup.add(crossbar);
+      }
+    }
+
+    // 6. 3D Translucent White Silicone Suction Cups
+    const cupZPositions = laneCount > 1 ? [-halfW * 0.65, halfW * 0.65] : [0];
+    for (const cup of track.suctionCups || []) {
+      let zBase = 0;
+      let bestD = Infinity;
+      for (let i = 0; i < samples.length; i += 3) {
+        const dx = samples[i].x - cup.x;
+        const dy = samples[i].y - cup.y;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) {
+          bestD = d;
+          zBase = cachedZOffsets[i];
+        }
+      }
+      for (const zOff of cupZPositions) {
+        const mesh = new THREE.Mesh(suctionCupGeom, suctionCupMat);
+        mesh.position.set(cup.x, cup.y - TRACK_THICKNESS - 0.12, zBase + zOff);
+        mesh.rotation.z = cup.angle || 0;
+        mesh.castShadow = true;
+        trackGroup.add(mesh);
+      }
+    }
+  }
+
+  /* ==========================================================================
+   * Avatar State, Real-Hand Car Placement & Pose Cross-Fade
+   * ======================================================================== */
 
   function triggerAvatarPlace(car, track) {
     if (!car || !track) return;
@@ -397,15 +1323,14 @@ export function createRenderer(canvas) {
     const startSample = track.sampleAt ? track.sampleAt(track.startS) : null;
     const tx = startSample ? startSample.x : car.x;
     const ty = startSample ? startSample.y : car.y;
-    const angle = startSample ? Math.atan2(startSample.ty, startSample.tx) : car.angle || 0;
     const wz =
       sampleDepthAtS(samples, cachedZOffsets, track.startS || 0) +
       getLaneZ(car.lane, track.laneCount);
 
-    avatarAnim.placeDuration = 0.68;
+    avatarAnim.placeDuration = 0.85;
     avatarAnim.placeTimer = avatarAnim.placeDuration;
     avatarAnim.placeCarId = car.id;
-    avatarAnim.placeTarget = { x: tx, y: ty, wz, angle };
+    avatarAnim.placeTarget = { x: tx, y: ty, wz };
     avatarAnim.placeSnapSparkled = false;
   }
 
@@ -417,19 +1342,36 @@ export function createRenderer(canvas) {
     }
   }
 
-  function updateAvatarState(state, track, dt) {
+  function getPlacementCarOffset(car, state) {
+    if (
+      !car ||
+      avatarAnim.placeTimer <= 0 ||
+      avatarAnim.placeCarId !== car.id ||
+      (state?.phase !== 'placing' && state?.phase !== 'ready')
+    ) {
+      return null;
+    }
+    const p = 1 - avatarAnim.placeTimer / avatarAnim.placeDuration;
+    if (p >= 0.36) {
+      const settle = clamp((p - 0.36) / 0.14, 0, 1);
+      return { dx: 0, dy: Math.sin(settle * Math.PI) * 0.05 };
+    }
+    const u = smoothstep(p / 0.36);
+    return {
+      dx: (1 - u) * 0.42,
+      dy: (1 - u) * 0.78 + Math.sin(u * Math.PI) * 0.2,
+    };
+  }
+
+  function updateAvatar(state, track, dt) {
     const cars = state?.cars || [];
     const events = state?.events || [];
 
-    // Sync placedCarIds when cars are reset/unplaced (e.g. Race Again or track/carCount change)
     for (const id of [...placedCarIds]) {
       const car = cars.find((c) => c.id === id);
-      if (!car || !car.placed) {
-        placedCarIds.delete(id);
-      }
+      if (!car || !car.placed) placedCarIds.delete(id);
     }
 
-    // Detect placement via events or placed boolean transition
     let placedThisFrame = null;
     for (const ev of events) {
       if (ev.type === 'snap') {
@@ -439,9 +1381,9 @@ export function createRenderer(canvas) {
           placedCarIds.add(car.id);
         }
       } else if (ev.type === 'loop') {
-        triggerAvatarCheer(0.95, 0.2);
+        triggerAvatarCheer(1.05, 0.25);
       } else if (ev.type === 'finish') {
-        triggerAvatarCheer(1.45, 0.26);
+        triggerAvatarCheer(1.65, 0.32);
       }
     }
 
@@ -451,10 +1393,10 @@ export function createRenderer(canvas) {
         placedThisFrame = car;
       }
       if (car.loopCompleted && !loopSparkledCarIds.has(car.id)) {
-        triggerAvatarCheer(0.95, 0.2);
+        triggerAvatarCheer(1.05, 0.25);
       }
       if (car.finished && !finishedCarIds.has(car.id)) {
-        triggerAvatarCheer(1.45, 0.26);
+        triggerAvatarCheer(1.65, 0.32);
       }
     }
 
@@ -462,11 +1404,11 @@ export function createRenderer(canvas) {
       triggerAvatarPlace(placedThisFrame, track);
     }
 
-    // Advance placement timer and emit snap sparkles right at touch-down
+    // Advance placement animation & trigger sparkle right at touch-down
     if (avatarAnim.placeTimer > 0) {
       avatarAnim.placeTimer = Math.max(0, avatarAnim.placeTimer - dt);
-      const progress = 1 - avatarAnim.placeTimer / avatarAnim.placeDuration;
-      if (progress >= 0.54 && !avatarAnim.placeSnapSparkled && avatarAnim.placeTarget) {
+      const p = 1 - avatarAnim.placeTimer / avatarAnim.placeDuration;
+      if (p >= 0.36 && !avatarAnim.placeSnapSparkled && avatarAnim.placeTarget) {
         avatarAnim.placeSnapSparkled = true;
         const t = avatarAnim.placeTarget;
         spawnSnapSparkles(t.x, t.y, t.wz);
@@ -476,54 +1418,197 @@ export function createRenderer(canvas) {
       }
     }
 
-    // Advance cheer bounce timer
     if (avatarAnim.cheerTimer > 0) {
       avatarAnim.cheerTimer = Math.max(0, avatarAnim.cheerTimer - dt);
     }
 
-    // Compute natural lean angle based on race phase
-    const startSample = track?.sampleAt ? track.sampleAt(track.startS) : null;
-    const avatarX = (startSample ? startSample.x : 1.3) + 2.25;
+    // Determine large immersed scale (~9.8–11.2m tall so toy track feels genuinely tabletop-sized!)
+    const bounds = track?.bounds || { minX: 0, maxX: 14, minY: 0, maxY: 5 };
+    const startSample = track?.sampleAt ? track.sampleAt(track.startS) : { x: 1.3, y: 4.5 };
+    const trackH = Math.max(4.4, bounds.maxY - Math.min(0, bounds.minY));
+    const avatarH = clamp(trackH * 2.05, 9.6, 11.4);
 
-    let targetLean = 0;
-    if (avatarAnim.placeTimer > 0) {
+    // Exact aspect ratios & head-locked X offset so head NEVER jumps during idle <-> placing cross-fade
+    const idleTex = poseTextures.idle || poseTextures.fallback;
+    const placingTex = poseTextures.placing || idleTex;
+    const idleAspect =
+      idleTex && idleTex.image ? idleTex.image.width / Math.max(1, idleTex.image.height) : 0.7487;
+    const placingAspect =
+      placingTex && placingTex.image
+        ? placingTex.image.width / Math.max(1, placingTex.image.height)
+        : 1.1862;
+
+    const idleW = avatarH * idleAspect;
+    const placingW = avatarH * placingAspect;
+    const placingMeshOffsetX = (IDLE_HEAD_U - 0.5) * idleW - (PLACING_HEAD_U - 0.5) * placingW;
+
+    // Unrotated fingertip position in avatarGroup local space
+    const handLocalX = placingMeshOffsetX + (PLACING_HAND_UV.x - 0.5) * placingW;
+    const handLocalY = (1 - PLACING_HAND_UV.y) * avatarH;
+
+    // Idle seat grounded on the playmat behind the track (between start tower and 360° loop)
+    const idleX = startSample.x + Math.min(5.2, Math.abs(handLocalX) * 0.86);
+    const idleY = -0.02;
+    const idleZ = -2.35;
+
+    let targetX = idleX;
+    let targetY = idleY;
+    let targetZ = idleZ;
+    let reachTiltZ = 0;
+
+    // Crisp single-pose selection (never draw two semi-transparent cutouts overlapping!)
+    let activePose = 'idle';
+
+    if (avatarAnim.placeTimer > 0 && avatarAnim.placeTarget) {
+      activePose = 'placing';
       const p = 1 - avatarAnim.placeTimer / avatarAnim.placeDuration;
-      const reachWave = Math.sin(clamp(p, 0, 1) * Math.PI);
-      targetLean = -0.095 * reachWave;
-    } else if (state?.phase === 'placing') {
-      targetLean = -0.045 + Math.sin(time * 2.4) * 0.02;
-    } else if (state?.phase === 'ready' || state?.phase === 'countdown') {
-      targetLean = -0.02 + Math.sin(time * 3.8) * 0.018;
-    } else if (state?.phase === 'racing') {
+      let reach = 0;
+      if (p < 0.28) reach = smoothstep(p / 0.28);
+      else if (p < 0.72) reach = 1;
+      else reach = 1 - smoothstep((p - 0.72) / 0.28);
+
+      const t = avatarAnim.placeTarget;
+      // Solve gentle grounded tilt so her real fingertips reach right up to the 3D start ramp
+      const desiredHandY = t.y + 0.14 - idleY;
+      const neededTilt = clamp(-(desiredHandY - handLocalY) / Math.max(2, Math.abs(handLocalX)), -0.34, 0.08);
+      reachTiltZ = neededTilt * reach;
+
+      const cosT = Math.cos(neededTilt);
+      const sinT = Math.sin(neededTilt);
+      const rotHandX = handLocalX * cosT - handLocalY * sinT;
+      const placeOriginX = t.x - rotHandX;
+      const placeOriginZ = -0.92;
+
+      targetX = lerp(idleX, placeOriginX, reach);
+      targetY = idleY; // stays 100% grounded on the playmat with zero floating gap!
+      targetZ = lerp(idleZ, placeOriginZ, reach);
+    } else if (avatarAnim.cheerTimer > 0 || state?.phase === 'finished') {
+      activePose = 'cheering';
+    }
+
+    // Excited bounce during cheer or gentle inviting bob while waiting to place
+    let bounceY = 0;
+    if (avatarAnim.cheerTimer > 0) {
+      const p = 1 - avatarAnim.cheerTimer / avatarAnim.cheerDuration;
+      bounceY = Math.abs(Math.sin(p * Math.PI * 3)) * avatarAnim.cheerIntensity * (1 - p);
+    } else if (state?.phase === 'placing' && avatarAnim.placeTimer <= 0) {
+      bounceY = Math.max(0, Math.sin(time * 2.4)) * 0.04;
+    }
+
+    // Gentle gaze/yaw following the lead car during racing
+    let wantYaw = 0;
+    if (state?.phase === 'racing') {
       const active = cars.filter((c) => c.placed && !c.fellOff);
       if (active.length > 0) {
         let lead = active[0];
         for (const c of active) {
           if (c.s > lead.s) lead = c;
         }
-        targetLean = clamp((lead.x - avatarX) * 0.014, -0.075, 0.095);
+        wantYaw = clamp((lead.x - idleX) * 0.025, -0.14, 0.18);
       }
-    } else if (state?.phase === 'finished') {
-      targetLean = Math.sin(time * 4.2) * 0.045;
-    }
-
-    const leanSmooth = 1 - Math.exp(-7.5 * dt);
-    avatarAnim.lean = lerp(avatarAnim.lean, targetLean, leanSmooth);
-
-    // Compute vertical bounce (excited hop on placement/cheer + gentle inviting bob)
-    let bounce = 0;
-    if (avatarAnim.placeTimer > 0) {
-      const p = 1 - avatarAnim.placeTimer / avatarAnim.placeDuration;
-      bounce += Math.sin(clamp(p, 0, 1) * Math.PI) * 0.14;
-    }
-    if (avatarAnim.cheerTimer > 0) {
-      const p = 1 - avatarAnim.cheerTimer / avatarAnim.cheerDuration;
-      const env = 1 - p;
-      bounce += Math.abs(Math.sin(p * Math.PI * 3)) * avatarAnim.cheerIntensity * env;
     } else if (state?.phase === 'placing') {
-      bounce += Math.max(0, Math.sin(time * 2.6)) * 0.035;
+      wantYaw = -0.05;
     }
-    avatarAnim.bounceY = bounce;
+    avatarAnim.yaw = lerp(avatarAnim.yaw, wantYaw, 1 - Math.exp(-5.5 * dt));
+
+    // Apply position, breathing, sway, reach tilt, and head-locked per-pose scaling
+    const breath = 1 + Math.sin(time * 2.1) * 0.01;
+    const swayZ = Math.sin(time * 1.35) * 0.012;
+
+    avatarGroup.position.set(targetX, targetY + bounceY, targetZ);
+    avatarGroup.rotation.set(0, avatarAnim.yaw, reachTiltZ + swayZ);
+
+    for (const key of ['idle', 'placing', 'cheering']) {
+      const mesh = avatarMeshes[key];
+      const tex = mesh.material.map;
+      if (!tex || key !== activePose) {
+        mesh.visible = false;
+        mesh.material.opacity = 0;
+      } else {
+        const aspect = tex.image ? tex.image.width / Math.max(1, tex.image.height) : 0.7487;
+        mesh.scale.set((avatarH * aspect) / Math.sqrt(breath), avatarH * breath, 1);
+        mesh.material.opacity = 1;
+        mesh.position.x = key === 'placing' ? placingMeshOffsetX : 0;
+        mesh.position.z = 0;
+        mesh.visible = true;
+      }
+    }
+  }
+
+  /* ==========================================================================
+   * Cars, Particles, & Smooth 3D Camera Framing
+   * ======================================================================== */
+
+  function syncCars(state, track) {
+    const cars = state?.cars || [];
+    const activeIds = new Set(cars.map((c) => c.id));
+    const samples = track?.samples || [];
+    const laneCount = track?.laneCount || 2;
+    const startSample = track?.sampleAt ? track.sampleAt(track.startS) : null;
+
+    // Remove stale car meshes if carCount shrank
+    for (const [id, entry] of carRegistry.entries()) {
+      if (!activeIds.has(id)) {
+        carsGroup.remove(entry.mesh.root);
+        carsGroup.remove(entry.ghost.group);
+        carRegistry.delete(id);
+      }
+    }
+
+    for (const car of cars) {
+      let entry = carRegistry.get(car.id);
+      if (!entry) {
+        const mesh = buildToyCarMesh(car);
+        const ghost = buildGhostCarMesh(car);
+        carsGroup.add(mesh.root);
+        carsGroup.add(ghost.group);
+        entry = { mesh, ghost };
+        carRegistry.set(car.id, entry);
+      }
+
+      const laneZ = getLaneZ(car.lane, laneCount);
+
+      if (!car.placed) {
+        entry.mesh.root.visible = false;
+        entry.ghost.group.visible = !!startSample;
+        if (startSample) {
+          const zStart = sampleDepthAtS(samples, cachedZOffsets, track.startS || 0) + laneZ;
+          entry.ghost.group.position.set(startSample.x, startSample.y, zStart);
+          entry.ghost.group.rotation.z = Math.atan2(startSample.ty, startSample.tx);
+          entry.ghost.mat.opacity = 0.24 + 0.2 * Math.sin(time * 4.5 + car.lane * 1.4);
+          entry.ghost.arrow.position.y = 0.48 + Math.sin(time * 6 + car.lane) * 0.08;
+        }
+      } else {
+        entry.ghost.group.visible = false;
+        entry.mesh.root.visible = true;
+
+        const trackZ = car.airborne ? 0.55 : sampleDepthAtS(samples, cachedZOffsets, car.s);
+        const wz = trackZ + laneZ;
+        const offset = getPlacementCarOffset(car, state);
+
+        entry.mesh.root.position.set(
+          car.x + (offset ? offset.dx : 0),
+          car.y + (offset ? offset.dy : 0),
+          wz
+        );
+        entry.mesh.root.rotation.set(0, 0, car.angle || 0);
+
+        // Spin all 4 wheels
+        const spin = -(car.wheelAngle || 0);
+        for (const w of entry.mesh.wheels) {
+          w.rotation.z = spin;
+        }
+
+        // Turbo exhaust flame cone
+        if (car.boosting && state?.phase === 'racing') {
+          entry.mesh.flameGroup.visible = true;
+          const flick = 0.8 + Math.random() * 0.45;
+          entry.mesh.flameGroup.scale.set(flick, 0.85 + Math.random() * 0.3, 0.85 + Math.random() * 0.3);
+        } else {
+          entry.mesh.flameGroup.visible = false;
+        }
+      }
+    }
   }
 
   function updateParticles(state, track, dt) {
@@ -537,21 +1622,19 @@ export function createRenderer(canvas) {
       const samples = track?.samples || [];
       for (const car of state.cars || []) {
         if (!car.placed) continue;
-        const wz = sampleDepthAtS(samples, cachedZOffsets, car.s) + getLaneZ(car.lane, track?.laneCount);
+        const wz =
+          sampleDepthAtS(samples, cachedZOffsets, car.s) + getLaneZ(car.lane, track?.laneCount);
 
         if (car.boosting && state.phase === 'racing') {
-          spawnBoostParticle(car, wz);
-          if (Math.random() < 0.65) spawnBoostParticle(car, wz);
+          spawnBoostEmber(car, wz);
         }
-
         if (car.loopCompleted && !loopSparkledCarIds.has(car.id)) {
           loopSparkledCarIds.add(car.id);
-          spawnLoopSparkle(car, wz);
+          spawnLoopSparkles(car.x, car.y, wz);
         }
-
         if (car.finished && !finishedCarIds.has(car.id)) {
           finishedCarIds.add(car.id);
-          spawnConfetti(car.x, car.y, wz);
+          spawnConfettiBurst(car.x, car.y, wz);
         }
       }
     }
@@ -560,958 +1643,158 @@ export function createRenderer(canvas) {
       const p = particles[i];
       p.life -= dt;
       if (p.life <= 0) {
+        particlesGroup.remove(p.mesh);
+        p.mesh.material.dispose();
         particles.splice(i, 1);
         continue;
       }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
+      p.mesh.position.x += p.vx * dt;
+      p.mesh.position.y += p.vy * dt;
+      p.mesh.position.z += p.vz * dt;
       if (p.type === 'confetti') {
-        p.vy -= 4.2 * dt;
-        p.vx *= 1 - 1.2 * dt;
-        p.rot += p.vrot * dt;
+        p.vy -= 4.8 * dt;
+        p.vx *= 1 - 1.1 * dt;
+        p.mesh.rotation.x += p.rx * dt;
+        p.mesh.rotation.y += p.ry * dt;
       } else if (p.type === 'spark') {
-        p.vy -= 2.2 * dt;
+        p.vy -= 2.4 * dt;
+        p.mesh.rotation.z += p.rx * dt;
       }
+      p.mesh.material.opacity = clamp(p.life / p.maxLife, 0, 1);
     }
   }
 
-  function drawBackdrop(track) {
-    // Vibrant warm lime-green studio backdrop
-    const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
-    bgGrad.addColorStop(0, '#9ccc65');
-    bgGrad.addColorStop(0.55, '#8bc34a');
-    bgGrad.addColorStop(1, '#7cb342');
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, width, height);
+  function updateCamera(state, track, uiState, dt) {
+    const bounds = track?.bounds || { minX: 0, maxX: 14, minY: 0, maxY: 5 };
+    const worldW = Math.max(8, bounds.maxX - bounds.minX + 2.4);
+    const trackTop = Math.max(bounds.maxY, 4.8);
+    // Frame both the 3D track AND the large immersed avatar (~9.6–11.4m tall) with comfortable headroom
+    const avatarTop = clamp(trackTop * 2.05, 9.6, 11.4);
+    const frameH = Math.max(trackTop + 2.6, avatarTop * 1.06);
 
-    // Subtle sunlit radial glow behind track center
-    const glowCenter = proj(cam.x, Math.max(1.2, cam.y + 0.4), 0);
-    const glowRadius = Math.max(width, height) * 0.6;
-    const radGrad = ctx.createRadialGradient(
-      glowCenter.x,
-      glowCenter.y,
-      glowRadius * 0.05,
-      glowCenter.x,
-      glowCenter.y,
-      glowRadius
-    );
-    radGrad.addColorStop(0, 'rgba(232, 245, 178, 0.34)');
-    radGrad.addColorStop(0.55, 'rgba(180, 224, 110, 0.12)');
-    radGrad.addColorStop(1, 'rgba(124, 179, 66, 0)');
-    ctx.fillStyle = radGrad;
-    ctx.fillRect(0, 0, width, height);
+    const aspect = width / Math.max(1, height);
+    const vFovRad = THREE.MathUtils.degToRad(camera.fov);
+    const distH = (frameH * 0.58) / Math.tan(vFovRad * 0.5);
+    const distW = (worldW * 0.56) / (Math.tan(vFovRad * 0.5) * aspect);
+    const overviewDist = Math.max(distH, distW, 15.0);
 
-    // Floor horizon plane (y = 0 at back edge z = 1.45)
-    const horizonY = proj(cam.x, 0, 1.45).y;
-    const clampedHorizon = clamp(horizonY, 0, height);
+    const overviewTargetX = (bounds.minX + bounds.maxX) * 0.5 + 0.15;
+    const overviewTargetY = clamp(frameH * 0.44, 3.4, 5.2);
 
-    const floorGrad = ctx.createLinearGradient(0, clampedHorizon, 0, height);
-    floorGrad.addColorStop(0, '#82ba43');
-    floorGrad.addColorStop(0.25, '#78b03b');
-    floorGrad.addColorStop(1, '#689f32');
-    ctx.fillStyle = floorGrad;
-    ctx.fillRect(0, clampedHorizon, width, height - clampedHorizon);
+    let wantTX = overviewTargetX;
+    let wantTY = overviewTargetY;
+    let wantDist = overviewDist;
 
-    // Soft horizon line highlight
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(0, clampedHorizon);
-    ctx.lineTo(width, clampedHorizon);
-    ctx.stroke();
-
-    // Soft studio playmat cast shadow under the entire track span
-    const bounds = track?.bounds;
-    if (bounds) {
-      const pL = proj(bounds.minX - 0.3, 0, 0.1);
-      const pR = proj(bounds.maxX + 0.3, 0, 0.1);
-      const midX = (pL.x + pR.x) * 0.5;
-      const midY = (pL.y + pR.y) * 0.5 + 8;
-      const rx = Math.max(80, Math.abs(pR.x - pL.x) * 0.54);
-      const ry = Math.max(12, cam.scale * 0.22);
-
-      ctx.save();
-      ctx.fillStyle = 'rgba(42, 74, 16, 0.16)';
-      ctx.beginPath();
-      ctx.ellipse(midX, midY, rx, ry, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-  }
-
-  function computeAvatarLayout(track) {
-    const startSample = track?.sampleAt ? track.sampleAt(track.startS) : null;
-    const bounds = track?.bounds || { minX: 0, maxX: 12, minY: 0, maxY: 4.8 };
-    const trackH = Math.max(3.4, bounds.maxY - Math.min(0, bounds.minY));
-
-    const worldX = (startSample ? startSample.x : 1.3) + 2.25;
-    const worldY = 0.0;
-    const worldZ = 1.25;
-    const worldH = clamp(trackH * 0.96, 3.6, 5.1);
-    const aspect = avatarLoaded ? avatarImg.naturalWidth / avatarImg.naturalHeight : 0.78;
-    const worldW = worldH * aspect;
-
-    const anchor = proj(worldX, worldY + avatarAnim.bounceY, worldZ);
-    const floorPt = proj(worldX, worldY, worldZ);
-    const drawH = worldH * cam.scale;
-    const drawW = worldW * cam.scale;
-
-    // Gentle idle breathing scale
-    const breath = 1 + Math.sin(time * 2.3) * 0.013;
-    const sway = Math.sin(time * 1.45) * 0.016;
-    const rot = avatarAnim.lean + sway;
-
-    // Shoulder origin in screen space for the animated placement arm
-    const localShoulderX = -drawW * 0.30;
-    const localShoulderY = -drawH * 0.44 * breath;
-    const cosR = Math.cos(rot);
-    const sinR = Math.sin(rot);
-    const shoulderX = anchor.x + localShoulderX * cosR - localShoulderY * sinR;
-    const shoulderY = anchor.y + localShoulderX * sinR + localShoulderY * cosR;
-
-    return {
-      anchor,
-      floorPt,
-      drawW,
-      drawH,
-      breath,
-      rot,
-      shoulderX,
-      shoulderY,
-    };
-  }
-
-  function drawAvatarBehindTrack(track) {
-    const layout = computeAvatarLayout(track);
-    avatarAnim.lastLayout = layout;
-
-    if (!avatarLoaded || !avatarImg) return;
-
-    const { anchor, floorPt, drawW, drawH, breath, rot } = layout;
-
-    // Soft grounded shadow on the lime-green playmat behind the blocks
-    ctx.save();
-    ctx.fillStyle = 'rgba(38, 68, 16, 0.22)';
-    ctx.beginPath();
-    ctx.ellipse(
-      floorPt.x,
-      floorPt.y + 4,
-      drawW * 0.38,
-      Math.max(8, cam.scale * 0.16),
-      0,
-      0,
-      Math.PI * 2
-    );
-    ctx.fill();
-    ctx.restore();
-
-    // Draw her cutout seated behind the track with gentle breathing & lean
-    ctx.save();
-    ctx.translate(anchor.x, anchor.y);
-    ctx.rotate(rot);
-    ctx.scale(1 / Math.sqrt(breath), breath);
-
-    // Subtle soft drop shadow so her fluffy yellow sweater pops warmly off the lime backdrop
-    ctx.shadowColor = 'rgba(30, 56, 12, 0.24)';
-    ctx.shadowBlur = Math.max(8, cam.scale * 0.16);
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 4;
-
-    ctx.drawImage(avatarImg, -drawW * 0.5, -drawH, drawW, drawH);
-    ctx.restore();
-  }
-
-  function getPlacementCarOffset(car, state) {
-    if (
-      !car ||
-      avatarAnim.placeTimer <= 0 ||
-      avatarAnim.placeCarId !== car.id ||
-      (state?.phase !== 'placing' && state?.phase !== 'ready')
-    ) {
-      return null;
-    }
-    const p = 1 - avatarAnim.placeTimer / avatarAnim.placeDuration;
-    if (p >= 0.56) {
-      // Tiny tactile settle spring right after landing on the track
-      const settle = clamp((p - 0.56) / 0.14, 0, 1);
-      const bump = Math.sin(settle * Math.PI) * 0.04;
-      return { dx: 0, dy: bump };
-    }
-    // Smooth arc guiding the car down onto the start slot
-    const u = smoothstep(p / 0.56);
-    const liftY = (1 - u) * 0.72 + Math.sin(u * Math.PI) * 0.24;
-    const shiftX = (1 - u) * 0.58;
-    return { dx: shiftX, dy: liftY };
-  }
-
-  function drawAvatarPlacementArm(state, track) {
-    if (avatarAnim.placeTimer <= 0 || !avatarAnim.placeTarget) return;
-    const layout = avatarAnim.lastLayout || computeAvatarLayout(track);
-    const { shoulderX, shoulderY } = layout;
-
-    const target = avatarAnim.placeTarget;
-    const targetScreen = proj(target.x, target.y, target.wz);
-    const p = 1 - avatarAnim.placeTimer / avatarAnim.placeDuration;
-
-    // 3-phase reach -> snap press -> retract
-    let handX;
-    let handY;
-    let alpha = 1;
-    let handGrip = 1; // 1 = holding/guiding car, 0 = open/releasing
-
-    if (p < 0.54) {
-      const u = smoothstep(p / 0.54);
-      const arcLift = Math.sin(u * Math.PI) * Math.max(36, cam.scale * 0.65);
-      handX = lerp(shoulderX, targetScreen.x, u);
-      handY = lerp(shoulderY, targetScreen.y - Math.max(10, cam.scale * 0.16), u) - arcLift;
-      handGrip = 1;
-      alpha = smoothstep(p / 0.12);
-    } else if (p < 0.66) {
-      const u = (p - 0.54) / 0.12;
-      const press = Math.sin(u * Math.PI) * 4;
-      handX = targetScreen.x;
-      handY = targetScreen.y - Math.max(10, cam.scale * 0.16) + press;
-      handGrip = 1 - u;
-      alpha = 1;
-    } else {
-      const u = smoothstep((p - 0.66) / 0.34);
-      const arcLift = Math.sin(u * Math.PI) * Math.max(28, cam.scale * 0.5);
-      handX = lerp(targetScreen.x, shoulderX, u);
-      handY = lerp(targetScreen.y - Math.max(12, cam.scale * 0.18), shoulderY, u) - arcLift;
-      handGrip = 0;
-      alpha = 1 - smoothstep((p - 0.86) / 0.14);
-    }
-
-    if (alpha <= 0.01) return;
-
-    const armThickness = clamp(cam.scale * 0.34, 14, 34);
-    const midX = (shoulderX + handX) * 0.5;
-    const midY = Math.min(shoulderY, handY) - Math.max(22, cam.scale * 0.42);
-    const wristAngle = Math.atan2(handY - midY, handX - midX);
-
-    ctx.save();
-    ctx.globalAlpha = alpha;
-
-    // Soft cast shadow under reaching arm
-    ctx.strokeStyle = 'rgba(28, 52, 14, 0.2)';
-    ctx.lineWidth = armThickness * 1.05;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(shoulderX, shoulderY + 8);
-    ctx.quadraticCurveTo(midX, midY + 12, handX, handY + 10);
-    ctx.stroke();
-
-    // Fluffy bright-yellow sweater sleeve (matches her yellow fluffy sweater)
-    const sleeveGrad = ctx.createLinearGradient(shoulderX, midY - armThickness, handX, handY + armThickness);
-    sleeveGrad.addColorStop(0, '#fff176');
-    sleeveGrad.addColorStop(0.42, '#fdd835');
-    sleeveGrad.addColorStop(1, '#f9a825');
-
-    ctx.strokeStyle = sleeveGrad;
-    ctx.lineWidth = armThickness;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(shoulderX, shoulderY);
-    ctx.quadraticCurveTo(midX, midY, handX, handY);
-    ctx.stroke();
-
-    // Fluffy sweater texture puffs along the sleeve
-    ctx.fillStyle = '#ffee58';
-    const puffs = 7;
-    for (let i = 1; i < puffs; i++) {
-      const t = i / puffs;
-      const omt = 1 - t;
-      const px = omt * omt * shoulderX + 2 * omt * t * midX + t * t * handX;
-      const py = omt * omt * shoulderY + 2 * omt * t * midY + t * t * handY;
-      ctx.beginPath();
-      ctx.arc(px, py - armThickness * 0.34, armThickness * 0.24, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Soft knit cuff + cute cartoon hand at the wrist
-    ctx.save();
-    ctx.translate(handX, handY);
-    ctx.rotate(wristAngle);
-
-    // Yellow knit cuff
-    ctx.fillStyle = '#fbc02d';
-    ctx.strokeStyle = '#e6a100';
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.roundRect(-armThickness * 0.55, -armThickness * 0.44, armThickness * 0.42, armThickness * 0.88, 6);
-    ctx.fill();
-    ctx.stroke();
-
-    // Cute warm-toned cartoon hand
-    const handR = armThickness * 0.42;
-    ctx.fillStyle = '#f5c29b';
-    ctx.strokeStyle = '#d4966a';
-    ctx.lineWidth = 1.5;
-
-    // Palm
-    ctx.beginPath();
-    ctx.ellipse(handR * 0.35, 0, handR * 0.78, handR * 0.66, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Rounded fingers (slightly curled when gripping car, relaxed when releasing)
-    const fingerSpread = lerp(0.45, 0.22, handGrip);
-    for (let f = -1; f <= 1; f++) {
-      ctx.beginPath();
-      ctx.ellipse(
-        handR * 0.98,
-        f * handR * fingerSpread * 1.45,
-        handR * 0.44,
-        handR * 0.22,
-        f * 0.15,
-        0,
-        Math.PI * 2
-      );
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // Thumb
-    ctx.beginPath();
-    ctx.ellipse(handR * 0.45, handR * 0.62, handR * 0.36, handR * 0.2, 0.55, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.restore();
-    ctx.restore();
-  }
-
-  function drawFoamBlocks(track) {
-    const blocks = track?.blocks || [];
-    if (blocks.length === 0) return;
-
-    const laneCount = track?.laneCount || 2;
-    const trackHalfW = (laneCount * LANE_WIDTH) * 0.5 + TRACK_EDGE_PAD;
-    const zFront = -(trackHalfW + 0.14);
-    const zBack = trackHalfW + 0.26;
-
-    // Draw blocks slightly sorted from left to right (for clean 3D right-face overlap)
-    const sorted = [...blocks].sort((a, b) => a.x - b.x || a.y - b.y);
-
-    for (const b of sorted) {
-      const { x, y, w, h } = b;
-
-      // Soft cast shadow on floor (y = 0)
-      const sBL = proj(x + 0.06, 0, zFront - 0.04);
-      const sBR = proj(x + w + 0.18, 0, zFront - 0.04);
-      const sTR = proj(x + w + 0.26, 0, zBack + 0.1);
-      const sTL = proj(x + 0.14, 0, zBack + 0.1);
-      ctx.fillStyle = 'rgba(35, 65, 14, 0.22)';
-      ctx.beginPath();
-      ctx.moveTo(sBL.x, sBL.y);
-      ctx.lineTo(sBR.x, sBR.y);
-      ctx.lineTo(sTR.x, sTR.y);
-      ctx.lineTo(sTL.x, sTL.y);
-      ctx.closePath();
-      ctx.fill();
-
-      // 8 corners of the 3D foam block
-      const fBL = proj(x, y, zFront);
-      const fBR = proj(x + w, y, zFront);
-      const fTR = proj(x + w, y + h, zFront);
-      const fTL = proj(x, y + h, zFront);
-
-      const bBR = proj(x + w, y, zBack);
-      const bTR = proj(x + w, y + h, zBack);
-      const bTL = proj(x, y + h, zBack);
-
-      // Right side face (shaded deep green foam)
-      const rightGrad = ctx.createLinearGradient(fBR.x, fTR.y, bBR.x, bBR.y);
-      rightGrad.addColorStop(0, '#5c932a');
-      rightGrad.addColorStop(1, '#46741e');
-      ctx.fillStyle = rightGrad;
-      ctx.beginPath();
-      ctx.moveTo(fBR.x, fBR.y);
-      ctx.lineTo(bBR.x, bBR.y);
-      ctx.lineTo(bTR.x, bTR.y);
-      ctx.lineTo(fTR.x, fTR.y);
-      ctx.closePath();
-      ctx.fill();
-
-      // Top face (bright sunlit lime foam)
-      const topGrad = ctx.createLinearGradient(fTL.x, fTL.y, bTR.x, bTR.y);
-      topGrad.addColorStop(0, '#aedc70');
-      topGrad.addColorStop(1, '#8fc44c');
-      ctx.fillStyle = topGrad;
-      ctx.beginPath();
-      ctx.moveTo(fTL.x, fTL.y);
-      ctx.lineTo(fTR.x, fTR.y);
-      ctx.lineTo(bTR.x, bTR.y);
-      ctx.lineTo(bTL.x, bTL.y);
-      ctx.closePath();
-      ctx.fill();
-
-      // Front face (rich chunky toy foam green)
-      const frontGrad = ctx.createLinearGradient(fTL.x, fTL.y, fBL.x, fBL.y);
-      frontGrad.addColorStop(0, '#7cb93b');
-      frontGrad.addColorStop(0.5, '#6da832');
-      frontGrad.addColorStop(1, '#5d9528');
-      ctx.fillStyle = frontGrad;
-      ctx.beginPath();
-      ctx.moveTo(fBL.x, fBL.y);
-      ctx.lineTo(fBR.x, fBR.y);
-      ctx.lineTo(fTR.x, fTR.y);
-      ctx.lineTo(fTL.x, fTL.y);
-      ctx.closePath();
-      ctx.fill();
-
-      // Crisp toy-block bevel highlights & subtle edge outline
-      ctx.strokeStyle = 'rgba(235, 255, 200, 0.42)';
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.moveTo(fTL.x, fTL.y);
-      ctx.lineTo(fTR.x, fTR.y);
-      ctx.lineTo(bTR.x, bTR.y);
-      ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(46, 82, 18, 0.35)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(fBL.x, fBL.y);
-      ctx.lineTo(fBR.x, fBR.y);
-      ctx.lineTo(bBR.x, bBR.y);
-      ctx.moveTo(fBR.x, fBR.y);
-      ctx.lineTo(fTR.x, fTR.y);
-      ctx.stroke();
-    }
-  }
-
-  function drawSuctionCups(track) {
-    const cups = track?.suctionCups || [];
-    if (cups.length === 0) return;
-
-    const samples = track?.samples || [];
-    const laneCount = track?.laneCount || 2;
-    const halfW = (laneCount * LANE_WIDTH) * 0.5 + TRACK_EDGE_PAD * 0.5;
-    const zPositions = laneCount > 1 ? [-halfW * 0.72, halfW * 0.72] : [0];
-
-    for (const cup of cups) {
-      // Find nearest sample depth so suction cup aligns with track
-      let zBase = 0;
-      if (samples.length > 0) {
-        let bestDist = Infinity;
-        for (let i = 0; i < samples.length; i += 3) {
-          const dx = samples[i].x - cup.x;
-          const dy = samples[i].y - cup.y;
-          const d = dx * dx + dy * dy;
-          if (d < bestDist) {
-            bestDist = d;
-            zBase = cachedZOffsets[i];
+    const mode = uiState?.cameraMode || 'auto';
+    if (mode === 'auto' && state?.phase === 'racing') {
+      const activeCars = (state.cars || []).filter((c) => c.placed && !c.fellOff);
+      if (activeCars.length > 0) {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const c of activeCars) {
+          minX = Math.min(minX, c.x);
+          maxX = Math.max(maxX, c.x);
+          minY = Math.min(minY, c.y);
+          maxY = Math.max(maxY, c.y);
+          if (track?.sampleAt && !c.finished) {
+            const ahead = track.sampleAt(Math.min(track.length, c.s + 2.6));
+            if (ahead) {
+              minX = Math.min(minX, ahead.x);
+              maxX = Math.max(maxX, ahead.x);
+              minY = Math.min(minY, ahead.y);
+              maxY = Math.max(maxY, ahead.y);
+            }
           }
         }
+
+        const spanW = Math.max(8.4, maxX - minX + 5.6);
+        const spanH = Math.max(6.8, maxY - minY + 4.8);
+        const dH = (spanH * 0.62) / Math.tan(vFovRad * 0.5);
+        const dW = (spanW * 0.58) / (Math.tan(vFovRad * 0.5) * aspect);
+        // Keep auto-camera zoomed subtly enough that her whole head stays cleanly framed under the HUD
+        wantDist = clamp(Math.max(dH, dW), overviewDist * 0.86, overviewDist * 1.02);
+        wantTX = clamp((minX + maxX) * 0.5, bounds.minX + 2.6, bounds.maxX - 2.6);
+        wantTY = clamp((minY + maxY) * 0.5 + 2.25, overviewTargetY - 0.1, overviewTargetY + 0.65);
       }
+    }
 
-      const angle = cup.angle || 0;
-      for (const zOff of zPositions) {
-        const p = proj(cup.x, cup.y, zBase + zOff);
-        const r = Math.max(5, cam.scale * 0.11);
+    // Gentle spring-back on manual drag orbit when not dragging
+    if (!camState.dragging) {
+      const spring = 1 - Math.exp(-3.0 * dt);
+      camState.orbitYaw = lerp(camState.orbitYaw, 0, spring * 0.35);
+      camState.orbitPitch = lerp(camState.orbitPitch, 0, spring * 0.35);
+    }
 
-        ctx.save();
-        ctx.translate(p.x, p.y);
-        ctx.rotate(-angle);
+    // Slightly elevated natural 3/4 tabletop perspective
+    const baseElev = 0.14 + camState.orbitPitch;
+    const baseYaw = -0.05 + camState.orbitYaw;
+    const wantPX = wantTX + Math.sin(baseYaw) * wantDist;
+    const wantPY = wantTY + Math.sin(baseElev) * wantDist;
+    const wantPZ = Math.cos(baseYaw) * Math.cos(baseElev) * wantDist;
 
-        // Translucent suction cup bell/dome
-        ctx.fillStyle = 'rgba(245, 250, 255, 0.78)';
-        ctx.strokeStyle = 'rgba(180, 205, 235, 0.9)';
-        ctx.lineWidth = 1.3;
-        ctx.beginPath();
-        ctx.moveTo(-r * 1.05, r * 0.45);
-        ctx.quadraticCurveTo(-r * 0.75, -r * 0.55, 0, -r * 0.55);
-        ctx.quadraticCurveTo(r * 0.75, -r * 0.55, r * 1.05, r * 0.45);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
+    if (!camState.initialized) {
+      camState.targetX = wantTX;
+      camState.targetY = wantTY;
+      camState.posX = wantPX;
+      camState.posY = wantPY;
+      camState.posZ = wantPZ;
+      camState.initialized = true;
+    } else {
+      const smooth = 1 - Math.exp(-4.5 * dt);
+      camState.targetX = lerp(camState.targetX, wantTX, smooth);
+      camState.targetY = lerp(camState.targetY, wantTY, smooth);
+      camState.posX = lerp(camState.posX, wantPX, smooth);
+      camState.posY = lerp(camState.posY, wantPY, smooth);
+      camState.posZ = lerp(camState.posZ, wantPZ, smooth);
+    }
 
-        // Base suction rim ellipse
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
-        ctx.beginPath();
-        ctx.ellipse(0, r * 0.45, r * 1.05, r * 0.28, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
+    // Screen shake
+    const inputShake = uiState?.shake || 0;
+    if (inputShake > camState.shakeDecay) camState.shakeDecay = inputShake;
+    let sx = 0;
+    let sy = 0;
+    if (camState.shakeDecay > 0.001) {
+      const mag = Math.min(0.32, camState.shakeDecay * 0.24);
+      sx = (Math.random() * 2 - 1) * mag;
+      sy = (Math.random() * 2 - 1) * mag;
+      camState.shakeDecay = Math.max(0, camState.shakeDecay - dt * 3.2);
+    }
 
-        // Glossy specular highlight on the translucent dome
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-        ctx.beginPath();
-        ctx.ellipse(-r * 0.28, -r * 0.08, r * 0.26, r * 0.14, -0.45, 0, Math.PI * 2);
-        ctx.fill();
+    camera.position.set(camState.posX + sx, camState.posY + sy, camState.posZ);
+    camera.lookAt(camState.targetX + sx * 0.5, camState.targetY + sy * 0.5, 0);
+  }
 
-        // Little attachment knob connecting up into track
-        ctx.fillStyle = 'rgba(225, 238, 255, 0.9)';
-        ctx.fillRect(-r * 0.24, -r * 0.9, r * 0.48, r * 0.42);
+  /* ==========================================================================
+   * Public API: resize, screenToWorld, render
+   * ======================================================================== */
 
-        ctx.restore();
-      }
+  function resize() {
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(1, Math.round(rect.width || canvas.clientWidth || window.innerWidth || 800));
+    const cssH = Math.max(1, Math.round(rect.height || canvas.clientHeight || window.innerHeight || 500));
+    const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    if (cssW !== width || cssH !== height || nextDpr !== dpr) {
+      width = cssW;
+      height = cssH;
+      dpr = nextDpr;
+      webgl.setPixelRatio(dpr);
+      webgl.setSize(width, height, false);
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
     }
   }
 
-  function drawTrackSegment(s0, s1, z0, z1, laneCount, track) {
-    const halfW = (laneCount * LANE_WIDTH) * 0.5 + TRACK_EDGE_PAD;
-    const z0F = z0 - halfW;
-    const z0B = z0 + halfW;
-    const z1F = z1 - halfW;
-    const z1B = z1 + halfW;
-
-    // Top surface corners
-    const t0F = proj(s0.x, s0.y, z0F);
-    const t0B = proj(s0.x, s0.y, z0B);
-    const t1F = proj(s1.x, s1.y, z1F);
-    const t1B = proj(s1.x, s1.y, z1B);
-
-    // Underside corners (offset along -normal for ribbon thickness)
-    const u0x = s0.x - s0.nx * TRACK_THICKNESS;
-    const u0y = s0.y - s0.ny * TRACK_THICKNESS;
-    const u1x = s1.x - s1.nx * TRACK_THICKNESS;
-    const u1y = s1.y - s1.ny * TRACK_THICKNESS;
-
-    const b0F = proj(u0x, u0y, z0F);
-    const b0B = proj(u0x, u0y, z0B);
-    const b1F = proj(u1x, u1y, z1F);
-    const b1B = proj(u1x, u1y, z1B);
-
-    const avgNy = (s0.ny + s1.ny) * 0.5;
-    const avgNx = (s0.nx + s1.nx) * 0.5;
-
-    // 1. Underside / back face (visible on the outside/top of the 360° loop!)
-    if (avgNy < 0.25) {
-      const underLight = 0.72 + clamp(-avgNy, 0, 1) * 0.22;
-      ctx.fillStyle = shadeHex('#2c3e9e', underLight);
-      ctx.beginPath();
-      ctx.moveTo(b0F.x, b0F.y);
-      ctx.lineTo(b1F.x, b1F.y);
-      ctx.lineTo(b1B.x, b1B.y);
-      ctx.lineTo(b0B.x, b0B.y);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // 2. Top racing surface (royal blue flex track)
-    const surfaceLight = 0.84 + clamp(avgNy * 0.5 + 0.5, 0, 1) * 0.26 + avgNx * 0.06;
-    ctx.fillStyle = shadeHex('#4259c9', surfaceLight);
-    ctx.beginPath();
-    ctx.moveTo(t0F.x, t0F.y);
-    ctx.lineTo(t1F.x, t1F.y);
-    ctx.lineTo(t1B.x, t1B.y);
-    ctx.lineTo(t0B.x, t0B.y);
-    ctx.closePath();
-    ctx.fill();
-
-    // Subtle glossy center highlight on upper slopes
-    if (avgNy > 0.15) {
-      ctx.strokeStyle = 'rgba(170, 196, 255, 0.24)';
-      ctx.lineWidth = Math.max(1, cam.scale * 0.03);
-      ctx.beginPath();
-      ctx.moveTo((t0F.x + t0B.x) * 0.5, (t0F.y + t0B.y) * 0.5);
-      ctx.lineTo((t1F.x + t1B.x) * 0.5, (t1F.y + t1B.y) * 0.5);
-      ctx.stroke();
-    }
-
-    // 3. Raised lane dividers (for 2 or 3 lanes)
-    if (laneCount > 1) {
-      ctx.strokeStyle = 'rgba(190, 212, 255, 0.62)';
-      ctx.lineWidth = Math.max(1.2, cam.scale * 0.022);
-      for (let d = 1; d < laneCount; d++) {
-        const frac = (TRACK_EDGE_PAD + d * LANE_WIDTH) / (halfW * 2);
-        const d0x = lerp(t0F.x, t0B.x, frac);
-        const d0y = lerp(t0F.y, t0B.y, frac);
-        const d1x = lerp(t1F.x, t1B.x, frac);
-        const d1y = lerp(t1F.y, t1B.y, frac);
-        ctx.beginPath();
-        ctx.moveTo(d0x, d0y);
-        ctx.lineTo(d1x, d1y);
-        ctx.stroke();
-      }
-    }
-
-    // 4. Boost pad animated chevrons
-    if (s0.boost || s1.boost) {
-      const pulse = 0.55 + 0.45 * Math.sin(time * 9 - s0.s * 6);
-      ctx.fillStyle = `rgba(0, 229, 255, ${0.28 + pulse * 0.32})`;
-      ctx.beginPath();
-      ctx.moveTo(t0F.x, t0F.y);
-      ctx.lineTo(t1F.x, t1F.y);
-      ctx.lineTo(t1B.x, t1B.y);
-      ctx.lineTo(t0B.x, t0B.y);
-      ctx.closePath();
-      ctx.fill();
-
-      // Animated gold/white chevron stripe every ~0.32m
-      const phase = ((s0.s - time * 1.9) % 0.34 + 0.34) % 0.34;
-      if (phase < 0.12) {
-        const m0x = (t0F.x + t0B.x) * 0.5;
-        const m0y = (t0F.y + t0B.y) * 0.5;
-        const m1x = (t1F.x + t1B.x) * 0.5;
-        const m1y = (t1F.y + t1B.y) * 0.5;
-        ctx.strokeStyle = '#fff59d';
-        ctx.lineWidth = Math.max(1.6, cam.scale * 0.032);
-        ctx.beginPath();
-        ctx.moveTo(lerp(t0F.x, t0B.x, 0.2), lerp(t0F.y, t0B.y, 0.2));
-        ctx.lineTo(m1x, m1y);
-        ctx.lineTo(lerp(t0F.x, t0B.x, 0.8), lerp(t0F.y, t0B.y, 0.8));
-        ctx.stroke();
-        // Tiny glow dot
-        ctx.fillStyle = 'rgba(255, 245, 157, 0.7)';
-        ctx.beginPath();
-        ctx.arc(m0x, m0y, Math.max(1.5, cam.scale * 0.02), 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // 5. Start line strip
-    if (track && s0.s <= track.startS && s1.s >= track.startS) {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-      ctx.lineWidth = Math.max(2, cam.scale * 0.04);
-      ctx.beginPath();
-      ctx.moveTo(t0F.x, t0F.y);
-      ctx.lineTo(t0B.x, t0B.y);
-      ctx.stroke();
-    }
-
-    // 6. Checkered finish strip
-    if (s0.finish || (track && Math.abs(s0.s - track.finishS) < 0.14)) {
-      const cells = laneCount * 2 + 2;
-      const bandParity = Math.floor(s0.s / 0.09) & 1;
-      for (let c = 0; c < cells; c++) {
-        const fA = c / cells;
-        const fB = (c + 1) / cells;
-        ctx.fillStyle = (c + bandParity) % 2 === 0 ? '#ffffff' : '#1a237e';
-        ctx.beginPath();
-        ctx.moveTo(lerp(t0F.x, t0B.x, fA), lerp(t0F.y, t0B.y, fA));
-        ctx.lineTo(lerp(t1F.x, t1B.x, fA), lerp(t1F.y, t1B.y, fA));
-        ctx.lineTo(lerp(t1F.x, t1B.x, fB), lerp(t1F.y, t1B.y, fB));
-        ctx.lineTo(lerp(t0F.x, t0B.x, fB), lerp(t0F.y, t0B.y, fB));
-        ctx.closePath();
-        ctx.fill();
-      }
-    }
-
-    // 7. Front extruded side thickness wall (gives rich 3D flexible plastic ribbon look)
-    ctx.fillStyle = '#25358c';
-    ctx.beginPath();
-    ctx.moveTo(t0F.x, t0F.y);
-    ctx.lineTo(t1F.x, t1F.y);
-    ctx.lineTo(b1F.x, b1F.y);
-    ctx.lineTo(b0F.x, b0F.y);
-    ctx.closePath();
-    ctx.fill();
-
-    // Raised outer guard rail highlights (front & back edges)
-    ctx.strokeStyle = '#6f87f5';
-    ctx.lineWidth = Math.max(1.5, cam.scale * 0.028);
-    ctx.beginPath();
-    ctx.moveTo(t0F.x, t0F.y);
-    ctx.lineTo(t1F.x, t1F.y);
-    ctx.stroke();
-
-    ctx.strokeStyle = '#5870df';
-    ctx.lineWidth = Math.max(1.2, cam.scale * 0.022);
-    ctx.beginPath();
-    ctx.moveTo(t0B.x, t0B.y);
-    ctx.lineTo(t1B.x, t1B.y);
-    ctx.stroke();
-  }
-
-  function drawFinishFlags(track) {
-    if (!track?.sampleAt) return;
-    const fin = track.sampleAt(track.finishS);
-    if (!fin) return;
-
-    const zBase = sampleDepthAtS(track.samples, cachedZOffsets, track.finishS);
-    const halfW = ((track.laneCount || 2) * LANE_WIDTH) * 0.5 + TRACK_EDGE_PAD + 0.06;
-
-    for (const side of [-1, 1]) {
-      const z = zBase + side * halfW;
-      const base = proj(fin.x, fin.y, z);
-      const top = proj(fin.x, fin.y + 0.62, z);
-
-      // Flag pole
-      ctx.strokeStyle = '#eceff1';
-      ctx.lineWidth = Math.max(2, cam.scale * 0.032);
-      ctx.beginPath();
-      ctx.moveTo(base.x, base.y);
-      ctx.lineTo(top.x, top.y);
-      ctx.stroke();
-
-      // Waving checkered flag pennant
-      const fw = Math.max(14, cam.scale * 0.28);
-      const fh = Math.max(9, cam.scale * 0.17);
-      const wave = Math.sin(time * 7 + side) * 2.5;
-
-      ctx.save();
-      ctx.translate(top.x, top.y);
-      const cols = 4;
-      const rows = 2;
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          ctx.fillStyle = (r + c) % 2 === 0 ? '#ffffff' : '#1e293b';
-          const x0 = (c / cols) * fw;
-          const y0 = (r / rows) * fh + (c / cols) * wave;
-          ctx.fillRect(x0, y0, fw / cols + 0.5, fh / rows + 0.5);
-        }
-      }
-      ctx.restore();
-    }
-  }
-
-  function drawCarGhost(car, track) {
-    if (!track?.sampleAt) return;
-    const startSample = track.sampleAt(track.startS);
-    if (!startSample) return;
-
-    const zBase = sampleDepthAtS(track.samples, cachedZOffsets, track.startS);
-    const wz = zBase + getLaneZ(car.lane, track.laneCount);
-    const p = proj(startSample.x, startSample.y, wz);
-    const angle = Math.atan2(startSample.ty, startSample.tx);
-
-    const len = Math.max(28, cam.scale * 0.62);
-    const h = Math.max(13, cam.scale * 0.25);
-    const pulse = 0.55 + 0.45 * Math.sin(time * 4.5 + car.lane * 1.4);
-
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    ctx.rotate(-angle);
-
-    // Soft glowing halo inviting click/placement
-    ctx.fillStyle = `rgba(255, 255, 255, ${0.14 + pulse * 0.18})`;
-    ctx.beginPath();
-    ctx.ellipse(0, -h * 0.55, len * 0.65, h * 0.85, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Dashed car silhouette
-    ctx.strokeStyle = car.accent || '#ffffff';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([5, 4]);
-    ctx.beginPath();
-    ctx.moveTo(-len * 0.48, -h * 0.22);
-    ctx.lineTo(-len * 0.44, -h * 0.72);
-    ctx.lineTo(-len * 0.12, -h * 1.05);
-    ctx.lineTo(len * 0.22, -h * 0.95);
-    ctx.lineTo(len * 0.48, -h * 0.45);
-    ctx.lineTo(len * 0.48, -h * 0.2);
-    ctx.closePath();
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Small bouncing downward chevron above slot
-    const bounce = Math.sin(time * 6 + car.lane) * 4;
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2.2;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.beginPath();
-    ctx.moveTo(-6, -h * 1.65 + bounce);
-    ctx.lineTo(0, -h * 1.25 + bounce);
-    ctx.lineTo(6, -h * 1.65 + bounce);
-    ctx.stroke();
-
-    ctx.restore();
-  }
-
-  function drawToyCar(car, wz, offset = null) {
-    const renderX = car.x + (offset ? offset.dx : 0);
-    const renderY = car.y + (offset ? offset.dy : 0);
-    const p = proj(renderX, renderY, wz);
-    const len = Math.max(28, cam.scale * 0.62);
-    const h = Math.max(13, cam.scale * 0.25);
-    const wheelR = Math.max(4.4, len * 0.155);
-
-    // Speed trail behind fast-moving cars
-    if (car.trail && car.trail.length > 2 && Math.abs(car.v) > 2.2) {
-      ctx.save();
-      ctx.lineCap = 'round';
-      for (let i = 1; i < car.trail.length; i++) {
-        const pt0 = car.trail[i - 1];
-        const pt1 = car.trail[i];
-        const a = (i / car.trail.length) * (car.boosting ? 0.55 : 0.25);
-        const s0 = proj(pt0.x, pt0.y, wz);
-        const s1 = proj(pt1.x, pt1.y, wz);
-        ctx.strokeStyle = car.boosting
-          ? `rgba(0, 229, 255, ${a})`
-          : `rgba(255, 255, 255, ${a})`;
-        ctx.lineWidth = Math.max(1.5, (i / car.trail.length) * h * 0.55);
-        ctx.beginPath();
-        ctx.moveTo(s0.x, s0.y - h * 0.35);
-        ctx.lineTo(s1.x, s1.y - h * 0.35);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    ctx.rotate(-(car.angle || 0));
-
-    // Drop shadow right on the track surface
-    if (!car.airborne) {
-      ctx.fillStyle = 'rgba(15, 24, 65, 0.36)';
-      ctx.beginPath();
-      ctx.ellipse(0, 1, len * 0.52, Math.max(2.5, h * 0.2), 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Turbo flame jet when boosting
-    if (car.boosting) {
-      const flicker = 0.8 + Math.random() * 0.45;
-      const flameLen = len * 0.58 * flicker;
-      const fGrad = ctx.createLinearGradient(-len * 0.48, 0, -len * 0.48 - flameLen, 0);
-      fGrad.addColorStop(0, '#ffffff');
-      fGrad.addColorStop(0.3, '#ffeb3b');
-      fGrad.addColorStop(0.7, '#ff5722');
-      fGrad.addColorStop(1, 'rgba(0, 229, 255, 0)');
-      ctx.fillStyle = fGrad;
-      ctx.beginPath();
-      ctx.moveTo(-len * 0.47, -wheelR * 1.45);
-      ctx.lineTo(-len * 0.47 - flameLen, -wheelR * 0.95);
-      ctx.lineTo(-len * 0.47, -wheelR * 0.45);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // Rear aerodynamic spoiler / wing
-    ctx.fillStyle = shadeHex(car.color, 0.72);
-    ctx.beginPath();
-    ctx.moveTo(-len * 0.44, -h * 0.66);
-    ctx.lineTo(-len * 0.54, -h * 1.12);
-    ctx.lineTo(-len * 0.35, -h * 1.04);
-    ctx.lineTo(-len * 0.34, -h * 0.68);
-    ctx.closePath();
-    ctx.fill();
-
-    // Main glossy sports-car body silhouette
-    const bodyGrad = ctx.createLinearGradient(0, -h * 1.2, 0, -wheelR * 0.3);
-    bodyGrad.addColorStop(0, car.accent || shadeHex(car.color, 1.22));
-    bodyGrad.addColorStop(0.35, car.color || '#e53935');
-    bodyGrad.addColorStop(1, shadeHex(car.color, 0.72));
-
-    ctx.fillStyle = bodyGrad;
-    ctx.beginPath();
-    ctx.moveTo(-len * 0.48, -wheelR * 0.62);
-    ctx.lineTo(-len * 0.5, -h * 0.68);
-    ctx.quadraticCurveTo(-len * 0.36, -h * 0.85, -len * 0.22, -h * 1.12);
-    ctx.quadraticCurveTo(0, -h * 1.24, len * 0.18, -h * 0.96);
-    ctx.quadraticCurveTo(len * 0.38, -h * 0.76, len * 0.51, -h * 0.46);
-    ctx.quadraticCurveTo(len * 0.53, -wheelR * 0.55, len * 0.46, -wheelR * 0.52);
-    ctx.lineTo(-len * 0.48, -wheelR * 0.52);
-    ctx.closePath();
-    ctx.fill();
-
-    // Crisp body outline
-    ctx.strokeStyle = 'rgba(20, 20, 35, 0.45)';
-    ctx.lineWidth = 1.1;
-    ctx.stroke();
-
-    // Dark tinted wrap-around cockpit windshield
-    const glassGrad = ctx.createLinearGradient(-len * 0.15, -h * 1.12, len * 0.15, -h * 0.62);
-    glassGrad.addColorStop(0, '#37474f');
-    glassGrad.addColorStop(0.45, '#1c262b');
-    glassGrad.addColorStop(1, '#0d1417');
-    ctx.fillStyle = glassGrad;
-    ctx.beginPath();
-    ctx.moveTo(-len * 0.21, -h * 0.72);
-    ctx.quadraticCurveTo(-len * 0.08, -h * 1.1, len * 0.08, -h * 1.04);
-    ctx.lineTo(len * 0.24, -h * 0.72);
-    ctx.closePath();
-    ctx.fill();
-
-    // Glass specular streak
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-    ctx.lineWidth = Math.max(1.2, h * 0.09);
-    ctx.beginPath();
-    ctx.moveTo(-len * 0.08, -h * 0.96);
-    ctx.lineTo(len * 0.08, -h * 0.92);
-    ctx.stroke();
-
-    // Glossy white specular highlight across car hood/roof
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.62)';
-    ctx.lineWidth = Math.max(1.2, h * 0.1);
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(len * 0.25, -h * 0.68);
-    ctx.quadraticCurveTo(len * 0.36, -h * 0.62, len * 0.43, -h * 0.52);
-    ctx.stroke();
-
-    // Racing stripe accent along side skirt
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
-    ctx.fillRect(-len * 0.28, -wheelR * 1.18, len * 0.54, Math.max(1.5, h * 0.12));
-
-    // LED headlight
-    ctx.fillStyle = '#fffde7';
-    ctx.beginPath();
-    ctx.ellipse(len * 0.45, -h * 0.48, len * 0.055, h * 0.12, -0.25, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Taillight
-    ctx.fillStyle = '#ff5252';
-    ctx.fillRect(-len * 0.5, -h * 0.64, len * 0.045, h * 0.18);
-
-    // Spinning wheels (rear & front)
-    const wheelOffsets = [-len * 0.29, len * 0.3];
-    const spin = car.wheelAngle || 0;
-    for (const wx of wheelOffsets) {
-      ctx.save();
-      ctx.translate(wx, -wheelR);
-
-      // Tire
-      ctx.fillStyle = '#1e232a';
-      ctx.beginPath();
-      ctx.arc(0, 0, wheelR, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Silver alloy rim
-      ctx.fillStyle = '#cfd8dc';
-      ctx.beginPath();
-      ctx.arc(0, 0, wheelR * 0.58, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Rotating spokes
-      ctx.rotate(spin);
-      ctx.strokeStyle = '#546e7a';
-      ctx.lineWidth = Math.max(1, wheelR * 0.16);
-      for (let k = 0; k < 3; k++) {
-        const a = (k * Math.PI) / 3;
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(a) * wheelR * 0.52, Math.sin(a) * wheelR * 0.52);
-        ctx.lineTo(-Math.cos(a) * wheelR * 0.52, -Math.sin(a) * wheelR * 0.52);
-        ctx.stroke();
-      }
-
-      // Hubcap center
-      ctx.fillStyle = car.accent || '#ffffff';
-      ctx.beginPath();
-      ctx.arc(0, 0, wheelR * 0.18, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.restore();
-    }
-
-    ctx.restore();
-  }
-
-  function drawParticles() {
-    for (const p of particles) {
-      const alpha = clamp(p.life / p.maxLife, 0, 1);
-      const pt = proj(p.x, p.y, p.z);
-
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.translate(pt.x, pt.y);
-
-      if (p.type === 'confetti') {
-        ctx.rotate(p.rot);
-        ctx.fillStyle = p.color;
-        ctx.fillRect(-p.size * 0.5, -p.size * 0.3, p.size, p.size * 0.6);
-      } else {
-        ctx.fillStyle = p.color;
-        ctx.beginPath();
-        ctx.arc(0, 0, p.size * (0.4 + 0.6 * alpha), 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
-    }
+  function screenToWorld(px, py) {
+    pointerNDC.x = (px / Math.max(1, width)) * 2 - 1;
+    pointerNDC.y = -(py / Math.max(1, height)) * 2 + 1;
+    raycaster.setFromCamera(pointerNDC, camera);
+    const hit = raycaster.ray.intersectPlane(trackPlaneZ0, hitPoint);
+    if (!hit) return { x: 0, y: 0 };
+    return { x: hitPoint.x, y: hitPoint.y };
   }
 
   function render(state, track, uiState = {}, dt = 1 / 60) {
@@ -1519,96 +1802,23 @@ export function createRenderer(canvas) {
     time += safeDt;
 
     resize();
-    ensureTrackCache(track);
-    updateCamera(state, track, uiState, safeDt);
-    updateAvatarState(state, track, safeDt);
+
+    if (track !== cachedTrack) {
+      rebuildTrackMeshes(track);
+    }
+
+    // Animate boost pad scrolling chevrons & waving finish flags
+    boostChevronTex.offset.y = -(time * 2.2) % 1;
+    for (const f of finishFlags) {
+      f.mesh.rotation.y = Math.sin(time * 6.5 + f.side) * 0.18;
+    }
+
+    updateAvatar(state, track, safeDt);
+    syncCars(state, track);
     updateParticles(state, track, safeDt);
+    updateCamera(state, track, uiState, safeDt);
 
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    // 1. Lime-green studio backdrop & floor shadow
-    drawBackdrop(track);
-
-    // 1.5. User avatar cutout seated behind the track & foam blocks
-    drawAvatarBehindTrack(track);
-
-    // 2. 3D extruded green foam support blocks
-    drawFoamBlocks(track);
-
-    // 3. Translucent white suction cups under the track
-    drawSuctionCups(track);
-
-    // 4. Depth-sorted 3D royal-blue track segments + cars (back-to-front)
-    //    Ensures the 360° loop-the-loop spirals cleanly with proper occlusion!
-    const samples = track?.samples || [];
-    const laneCount = track?.laneCount || 2;
-    const drawList = [];
-
-    for (let i = 0; i < samples.length - 1; i++) {
-      const s0 = samples[i];
-      const s1 = samples[i + 1];
-      const z0 = cachedZOffsets[i];
-      const z1 = cachedZOffsets[i + 1];
-      const avgZ = (z0 + z1) * 0.5;
-      drawList.push({
-        sortZ: avgZ,
-        order: 0,
-        idx: i,
-        s0,
-        s1,
-        z0,
-        z1,
-      });
-    }
-
-    const cars = state?.cars || [];
-    for (const car of cars) {
-      const laneZ = getLaneZ(car.lane, laneCount);
-      if (!car.placed) {
-        const startZ = sampleDepthAtS(samples, cachedZOffsets, track?.startS || 0);
-        drawList.push({
-          sortZ: startZ - 0.015 + laneZ * 0.02,
-          order: 1,
-          ghost: true,
-          car,
-        });
-      } else {
-        const trackZ = car.airborne ? -0.35 : sampleDepthAtS(samples, cachedZOffsets, car.s);
-        drawList.push({
-          sortZ: trackZ - 0.015 + laneZ * 0.02,
-          order: 1,
-          ghost: false,
-          car,
-          wz: trackZ + laneZ,
-        });
-      }
-    }
-
-    // Descending sortZ: larger Z (farther back) draws first, smaller Z (closer front) draws on top
-    drawList.sort((a, b) => b.sortZ - a.sortZ || a.order - b.order);
-
-    for (const item of drawList) {
-      if (item.order === 0) {
-        drawTrackSegment(item.s0, item.s1, item.z0, item.z1, laneCount, track);
-      } else if (item.ghost) {
-        drawCarGhost(item.car, track);
-      } else {
-        const placeOffset = getPlacementCarOffset(item.car, state);
-        drawToyCar(item.car, item.wz, placeOffset);
-      }
-    }
-
-    // 5. Checkered finish flags
-    drawFinishFlags(track);
-
-    // 5.5. Animated fluffy-yellow-sweater arm reaching over start ramp when placing a car
-    drawAvatarPlacementArm(state, track);
-
-    // 6. Particles (turbo flames, loop sparkles, victory confetti)
-    drawParticles();
-
-    ctx.restore();
+    webgl.render(scene, camera);
   }
 
   return {
