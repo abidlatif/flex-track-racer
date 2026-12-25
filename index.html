@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Flex Track Racer</title>
+  <link rel="icon" type="image/png" href="./assets/avatar-badge.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Full-viewport game canvas -->
+    <canvas id="game-canvas" aria-label="Flex Track Racer game canvas"></canvas>
+
+    <!-- Top Floating HUD Bar -->
+    <header class="hud-top" role="banner">
+      <div class="hud-pill brand-pill">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
+            <circle cx="14" cy="14" r="11" stroke="#3f51b5" stroke-width="4" />
+            <path d="M5 21 C10 21, 18 21, 23 21" stroke="#3f51b5" stroke-width="3.5" stroke-linecap="round" />
+            <circle cx="14" cy="5.5" r="3" fill="#e53935" />
+          </svg>
+        </span>
+        <h1 class="brand-title">Flex Track Racer</h1>
+      </div>
+
+      <!-- Track Selector Pills -->
+      <nav class="hud-pill control-group" id="track-selector" aria-label="Track selection">
+        <button type="button" class="pill-btn active" data-preset="classic-loop">Classic Loop</button>
+        <button type="button" class="pill-btn" data-preset="double-loop">Double Loop</button>
+        <button type="button" class="pill-btn" data-preset="wave-jump">Wave &amp; Boost</button>
+        <button type="button" class="pill-btn" data-preset="custom">Custom</button>
+      </nav>
+
+      <!-- Car Count Selector -->
+      <div class="hud-pill control-group" id="car-count-selector" role="group" aria-label="Number of cars">
+        <button type="button" class="pill-btn" data-cars="1">1 Car</button>
+        <button type="button" class="pill-btn active" data-cars="2">2 Cars</button>
+        <button type="button" class="pill-btn" data-cars="3">3 Cars</button>
+      </div>
+
+      <!-- Utility Controls: Camera + Sound + Reset -->
+      <div class="hud-pill utility-group">
+        <button type="button" id="camera-toggle" class="icon-pill-btn" title="Toggle Camera (C)">
+          <span class="btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M23 7l-7 5 7 5V7z"></path>
+              <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+            </svg>
+          </span>
+          <span id="camera-label">Auto</span>
+        </button>
+
+        <button type="button" id="mute-toggle" class="icon-pill-btn" title="Toggle Sound (M)" aria-pressed="false">
+          <span id="mute-icon" class="btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+            </svg>
+          </span>
+        </button>
+
+        <button type="button" id="reset-btn" class="icon-pill-btn" title="Reset Race (R)">
+          <span class="btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="1 4 1 10 7 10"></polyline>
+              <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+            </svg>
+          </span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Collapsible Custom Track Builder Panel -->
+    <aside id="custom-panel" class="custom-panel hidden" aria-label="Custom track builder">
+      <div class="custom-panel-header">
+        <span class="custom-panel-title">Custom Track</span>
+        <button type="button" id="custom-collapse-btn" class="collapse-btn" aria-expanded="true" title="Collapse panel">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="5 12 10 7 15 12"></polyline>
+          </svg>
+        </button>
+      </div>
+      <div id="custom-panel-body" class="custom-panel-body">
+        <label class="slider-row">
+          <span class="slider-label">
+            <span>Drop Height</span>
+            <strong id="val-drop-height">4.8 m</strong>
+          </span>
+          <input type="range" id="slider-drop-height" min="2.5" max="7.0" step="0.1" value="4.8" />
+        </label>
+
+        <label class="slider-row">
+          <span class="slider-label">
+            <span>Loop Size</span>
+            <strong id="val-loop-radius">1.25 m</strong>
+          </span>
+          <input type="range" id="slider-loop-radius" min="0.7" max="1.8" step="0.05" value="1.25" />
+        </label>
+
+        <label class="slider-row">
+          <span class="slider-label">
+            <span>Wave Hills</span>
+            <strong id="val-wave-amp">0.35 m</strong>
+          </span>
+          <input type="range" id="slider-wave-amp" min="0" max="1.0" step="0.05" value="0.35" />
+        </label>
+
+        <div class="toggle-row">
+          <span class="toggle-label">360° Loop</span>
+          <label class="switch">
+            <input type="checkbox" id="toggle-has-loop" checked />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Countdown Banner -->
+    <div id="countdown-overlay" class="countdown-overlay hidden" aria-live="assertive">
+      <div id="countdown-text" class="countdown-badge">3</div>
+    </div>
+
+    <!-- Bottom Floating Action / Race Control Dock -->
+    <footer class="hud-bottom" role="contentinfo">
+      <!-- Pre-race Placement & Launch Bar -->
+      <div id="placement-dock" class="dock-panel placement-dock">
+        <div class="operator-banner">
+          <img
+            id="placement-avatar"
+            class="operator-avatar"
+            src="./assets/avatar-badge.png"
+            alt="Racer avatar"
+            width="42"
+            height="42"
+          />
+          <div class="placement-hint" id="placement-hint">
+            Tap a car or the track to place it!
+          </div>
+        </div>
+        <div class="placement-row">
+          <div id="car-place-badges" class="car-place-badges"></div>
+          <button type="button" id="launch-btn" class="launch-btn">
+            <span class="launch-btn-text">LAUNCH!</span>
+            <span class="launch-btn-sub">START RACE</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Active Race Live Telemetry & Boost Bar -->
+      <div id="race-dock" class="dock-panel race-dock hidden">
+        <div class="race-lead">
+          <img
+            id="race-avatar"
+            class="operator-avatar operator-avatar-sm"
+            src="./assets/avatar-badge.png"
+            alt="Racer avatar"
+            width="36"
+            height="36"
+          />
+          <div id="race-timer" class="race-timer">0.00s</div>
+        </div>
+        <div id="race-car-cards" class="race-car-cards"></div>
+      </div>
+    </footer>
+
+    <!-- Celebratory Podium Overlay -->
+    <div id="podium-overlay" class="podium-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="podium-title">
+      <div class="podium-card">
+        <div class="podium-hero">
+          <img
+            id="podium-avatar"
+            class="podium-avatar"
+            src="./assets/avatar-badge.png"
+            alt="Racer celebrating"
+            width="76"
+            height="76"
+          />
+          <div class="podium-ribbon">GREAT RACE!</div>
+        </div>
+        <h2 id="podium-title" class="podium-title">Red Racer Wins!</h2>
+        <div id="podium-list" class="podium-list"></div>
+        <div class="podium-actions">
+          <button type="button" id="race-again-btn" class="launch-btn podium-btn">
+            <span class="launch-btn-text">RACE AGAIN</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
